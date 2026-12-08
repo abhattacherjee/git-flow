@@ -269,7 +269,7 @@ def test_nonlinked_commands_match_origin_develop(feature_pr_block):
     template = TEMPLATE.read_text(encoding="utf-8")
     fallback = _bash_blocks(template.split("For `LINKED=false`:", 1)[1])[0]
     release = _bash_blocks(template.split("For a manual finish with `LINKED=false`:", 1)[1])[0]
-    bump = template.split("### 4b. Post-release", 1)[1].split("### 5.", 1)[0]
+    bump = template.split("### 4b. Post-release", 1)[1].split("### 4c.", 1)[0]
     commit, push = _bash_blocks(bump)
 
     def else_body(block):

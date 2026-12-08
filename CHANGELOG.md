@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `/finish` of a release or hotfix now checks that the release reached production (step 4c). When the ship-issue skill's `repo_deploy.py` is installed, it runs it with `--branch main` and reports each line: commit statuses, the production health check, and the Sentry releases to look up. A repo with no entry in the deploy map needs nothing. The step only reads; it never merges, tags or pushes. (#63, claude-code-config#1029)
+
 ### Changed
 
 - Synced harden-repo hooks to v1.5.1 (fleet-sync).
