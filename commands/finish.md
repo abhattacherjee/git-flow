@@ -368,9 +368,35 @@ After merging back to develop, bump the version to the next patch and ensure `[U
    fi
    ```
 
+### 4c. Production deploy checks (release and hotfix only)
+
+After the release lands on `main`, check that it reached production. The checks come from the
+deploy map at `~/.claude/factory/deploy.json` (claude-code-config#1029). This step only reads and
+waits: it never merges, tags or pushes.
+
+```bash
+DEPLOY=~/.claude/skills/ship-issue/scripts/repo_deploy.py
+if [ -f "$DEPLOY" ]; then
+  git fetch origin main
+  python3 "$DEPLOY" --branch main --merge "$(git rev-parse origin/main)" --repo .
+  echo "repo_deploy exit $?"
+fi
+```
+
+Report each `repo_deploy:` line as it stands:
+
+- `no deploy entry` or `no main deploy`: this repo has no production checks. Nothing to do.
+- Exit 0: production runs the release.
+- Exit 5: the commit statuses and health checks passed, and Sentry is still to check. Look up each
+  printed project's release ending `+<sha7>` in the printed org with the Sentry connector
+  (`find_releases`), and report it with 0 new issues, or report the new issues.
+- Exit 1 (`failed`), 3 (`held`) or 4 (`timeout`): report it with its reason. Do not retry it
+  silently and do not change anything to make it pass.
+- Exit 2: an operational error. Report its stderr line.
+
 ### 5. Hotfix Branch Finish
 
-Same as release finish but uses hotfix branch name. The tag is the hotfix version (already set on the branch). **Also creates a GitHub release** (step 4a) and **bumps develop version** (step 4b).
+Same as release finish but uses hotfix branch name. The tag is the hotfix version (already set on the branch). **Also creates a GitHub release** (step 4a), **bumps develop version** (step 4b) and **runs the production deploy checks** (step 4c).
 
 ### 6. Error Handling
 
