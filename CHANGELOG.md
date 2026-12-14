@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- `/finish` of a release or hotfix now checks that the release reached production (step 4c). When the ship-issue skill's `repo_deploy.py` is installed, it runs it with `--branch main` and reports each line: commit statuses, the production health check, and the Sentry releases to look up. A repo with no entry in the deploy map needs nothing. The step adds no merge, tag or push of its own and checks the release tag's commit. (#63, claude-code-config#1029)
+- `/finish` of a release or hotfix now checks that the release reached production (step 4c). When the ship-issue skill's `repo_deploy.py` is installed, it checks the release tag's target with `--branch main` and a 540 s cap on the preview poll and local-pwa lock wait. A repo with no entry in the deploy map needs nothing. The step adds no merge, tag or push of its own. (#63, claude-code-config#1029)
 
 ### Changed
 

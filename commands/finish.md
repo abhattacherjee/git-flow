@@ -245,7 +245,7 @@ printf 'git -C %q worktree remove %q\n' "$MAIN_CHECKOUT" "$HERE"
 
 ### 4. Release Branch Finish
 
-In linked mode, prefer `scripts/git-flow-finish.sh` for release and hotfix when the repo has it and neither `--no-tag` nor `--no-delete` is set. The script handles linked worktrees, the GitHub release, and the version bump.
+In linked mode, prefer `scripts/git-flow-finish.sh` for release and hotfix when the repo has it and neither `--no-tag` nor `--no-delete` is set. The script handles linked worktrees, the GitHub release, and the version bump, and you still run step 4c after it finishes.
 
 For a manual finish with `LINKED=false`:
 
@@ -371,40 +371,50 @@ After merging back to develop, bump the version to the next patch and ensure `[U
 ### 4c. Production deploy checks (release and hotfix only)
 
 After the release lands on `main`, check that the release tag's commit reached production.
+Run the block from the repo root. Each Bash call starts a fresh shell. Put
+`VERSION=<the tag just pushed>` (for example, `VERSION=v2.4.0`) on its own line before
+the block in the same call. Use the tag that step 4 or `scripts/git-flow-finish.sh` created.
+
 This step adds no merge, tag or push of its own. The repo's `main` entry in
 `~/.claude/factory/deploy.json` (claude-code-config#1029) determines what `repo_deploy.py` does.
-A `preview` entry only reads. A `local-pwa` entry runs its configured steps in its configured
-checkout. `--dry-run` prints the plan and changes nothing.
+A `preview` entry only reads (it may fetch). A `local-pwa` entry runs its configured steps in
+its configured checkout. Those steps are not capped by `--timeout`, so run the call in the
+background with a stall watcher for a `local-pwa` entry. Add `--dry-run` to see the plan
+first. It changes nothing.
+
+`--timeout 540` keeps the wait inside one Bash call. The tool allows 600 s.
+
+With `--no-tag` there is no tag, so run the same command by hand with `--merge` set to the
+main merge SHA. Get it with `git rev-parse origin/main` right after step 4's push. Check
+with `git log -1 --format=%s origin/main` that it is the merge of the release or hotfix branch.
 
 ```bash
 DEPLOY="$HOME/.claude/skills/ship-issue/scripts/repo_deploy.py"
-if [ -f "$DEPLOY" ]; then
-  if MAIN_SHA=$(git rev-parse --verify --quiet "refs/tags/$VERSION^{commit}"); then
-    python3 "$DEPLOY" --branch main --merge "$MAIN_SHA" --repo .
-    echo "repo_deploy exit $?"
-  else
-    echo "repo_deploy skipped: no tag $VERSION; run it with --merge <the main merge commit>"
-  fi
+if [ ! -f "$DEPLOY" ]; then
+  echo "repo_deploy skipped: $DEPLOY is not installed"
+elif [ -z "$VERSION" ]; then
+  echo "repo_deploy skipped: VERSION is empty; set it to the tag just pushed"
+elif MAIN_SHA=$(git rev-parse --verify --quiet "refs/tags/$VERSION^0"); then
+  python3 "$DEPLOY" --branch main --merge "$MAIN_SHA" --repo . --timeout 540
+  echo "repo_deploy exit $?"
+else
+  echo "repo_deploy skipped: no tag $VERSION; run it by hand with --merge <the main merge sha>"
 fi
 ```
 
-`$VERSION` is the version just released (the tag from step 4). With `--no-tag` there is no tag,
-so run the same command by hand with `--merge` set to the merge commit pushed to `main` in step 4.
-
 Report each `repo_deploy:` line as it stands:
 
+- `repo_deploy skipped: ...` means nothing was checked. Fix what the line names and run it
+  again, or report that no deploy check ran.
 - `no deploy entry`, `no main deploy` or `deploy type none` means this repo has no production
-  checks. Report that there are no checks to run. Exit 0 here is not a production success.
-- Exit 0 with `deployed ...` or `current at ...; health ok` confirms production runs the release.
-- Exit 5 means the commit statuses and health checks passed and Sentry still needs checking.
-  For each `sentry: unchecked` line, use the Sentry connector (`find_releases`) to look up every
-  release it names in the printed org and environment. A project can name several releases, one
-  per running commit. Each release must exist and have 0 new issues. A missing release is a
-  failure. Never fall back to the merge release. Report the Sentry result next to the script's lines.
-- Exit 1 (`failed`), Exit 3 (`held`) or Exit 4 (`timeout`) needs to be reported with its reason.
-  Do not retry it silently and do not change anything to make it pass.
-- Exit 2 indicates an operational error. Report its stderr line.
-- For `repo_deploy skipped: no tag`, run it by hand as above.
+  checks and needs nothing. Exit 0 here is not a production success.
+- Exit 5 means statuses and health passed, and the Sentry lookup is still to do.
+- For Exit 1 (`failed`), Exit 3 (`held`) or Exit 4 (`timeout`), report the result and its
+  reason as they stand. Do not retry it silently and do not change anything to make it pass.
+
+For every other line and for the Sentry release checks (look up every release named in the
+printed org and environment with `find_releases`, treating any missing release as a failure),
+follow step 7 in `~/.claude/skills/ship-issue/references/live-deploy.md`.
 
 ### 5. Hotfix Branch Finish
 
