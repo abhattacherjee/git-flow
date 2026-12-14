@@ -370,29 +370,41 @@ After merging back to develop, bump the version to the next patch and ensure `[U
 
 ### 4c. Production deploy checks (release and hotfix only)
 
-After the release lands on `main`, check that it reached production. The checks come from the
-deploy map at `~/.claude/factory/deploy.json` (claude-code-config#1029). This step only reads and
-waits: it never merges, tags or pushes.
+After the release lands on `main`, check that the release tag's commit reached production.
+This step adds no merge, tag or push of its own. The repo's `main` entry in
+`~/.claude/factory/deploy.json` (claude-code-config#1029) determines what `repo_deploy.py` does.
+A `preview` entry only reads. A `local-pwa` entry runs its configured steps in its configured
+checkout. `--dry-run` prints the plan and changes nothing.
 
 ```bash
-DEPLOY=~/.claude/skills/ship-issue/scripts/repo_deploy.py
+DEPLOY="$HOME/.claude/skills/ship-issue/scripts/repo_deploy.py"
 if [ -f "$DEPLOY" ]; then
-  git fetch origin main
-  python3 "$DEPLOY" --branch main --merge "$(git rev-parse origin/main)" --repo .
-  echo "repo_deploy exit $?"
+  if MAIN_SHA=$(git rev-parse --verify --quiet "refs/tags/$VERSION^{commit}"); then
+    python3 "$DEPLOY" --branch main --merge "$MAIN_SHA" --repo .
+    echo "repo_deploy exit $?"
+  else
+    echo "repo_deploy skipped: no tag $VERSION; run it with --merge <the main merge commit>"
+  fi
 fi
 ```
 
+`$VERSION` is the version just released (the tag from step 4). With `--no-tag` there is no tag,
+so run the same command by hand with `--merge` set to the merge commit pushed to `main` in step 4.
+
 Report each `repo_deploy:` line as it stands:
 
-- `no deploy entry` or `no main deploy`: this repo has no production checks. Nothing to do.
-- Exit 0: production runs the release.
-- Exit 5: the commit statuses and health checks passed, and Sentry is still to check. Look up each
-  printed project's release ending `+<sha7>` in the printed org with the Sentry connector
-  (`find_releases`), and report it with 0 new issues, or report the new issues.
-- Exit 1 (`failed`), 3 (`held`) or 4 (`timeout`): report it with its reason. Do not retry it
-  silently and do not change anything to make it pass.
-- Exit 2: an operational error. Report its stderr line.
+- `no deploy entry`, `no main deploy` or `deploy type none` means this repo has no production
+  checks. Report that there are no checks to run. Exit 0 here is not a production success.
+- Exit 0 with `deployed ...` or `current at ...; health ok` confirms production runs the release.
+- Exit 5 means the commit statuses and health checks passed and Sentry still needs checking.
+  For each `sentry: unchecked` line, use the Sentry connector (`find_releases`) to look up every
+  release it names in the printed org and environment. A project can name several releases, one
+  per running commit. Each release must exist and have 0 new issues. A missing release is a
+  failure. Never fall back to the merge release. Report the Sentry result next to the script's lines.
+- Exit 1 (`failed`), Exit 3 (`held`) or Exit 4 (`timeout`) needs to be reported with its reason.
+  Do not retry it silently and do not change anything to make it pass.
+- Exit 2 indicates an operational error. Report its stderr line.
+- For `repo_deploy skipped: no tag`, run it by hand as above.
 
 ### 5. Hotfix Branch Finish
 
