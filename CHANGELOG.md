@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `/finish` of a release or hotfix now checks that the release reached production (step 4c). When the ship-issue skill's `repo_deploy.py` is installed, it checks the release tag's target with `--branch main`, run in the background. A repo with no entry in the deploy map needs nothing. The step adds no merge, tag or push of its own. (#63, claude-code-config#1029)
+
 ### Changed
 
 - Synced harden-repo hooks to v1.5.1 (fleet-sync).
