@@ -177,8 +177,10 @@ def test_step_4c_names_this_steps_outcomes():
         "step 7",
     ):
         assert outcome in prose, outcome
-    for instruction in ("run_in_background", "stall", "step 6"):
+    for instruction in ("run_in_background", "silence is not a stall", "step 6"):
         assert instruction in step, instruction
+    # A silent wait is normal: repo_deploy.py prints nothing until it exits.
+    assert "no output for about" not in step
 
 
 def test_release_finish_names_step_4c_after_script():
@@ -187,6 +189,8 @@ def test_release_finish_names_step_4c_after_script():
     assert "you still run step 4c after it finishes" in release
     assert "--no-tag" in release
     assert "step 4c needs it" in release
+    # HEAD after the step 4 block is the develop back-merge, not main.
+    assert "`git rev-parse origin/main` right after the push to main" in release
 
 
 def test_hotfix_finish_names_step_4c():

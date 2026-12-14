@@ -246,7 +246,7 @@ printf 'git -C %q worktree remove %q\n' "$MAIN_CHECKOUT" "$HERE"
 ### 4. Release Branch Finish
 
 In linked mode, prefer `scripts/git-flow-finish.sh` for release and hotfix when the repo has it and neither `--no-tag` nor `--no-delete` is set. The script handles linked worktrees, the GitHub release, and the version bump, and you still run step 4c after it finishes.
-With `--no-tag`, note the main merge SHA (`git rev-parse HEAD` right after the push to main) before you go on; step 4c needs it.
+With `--no-tag`, note the main merge SHA (`git rev-parse origin/main` right after the push to main) before you go on; step 4c needs it.
 
 For a manual finish with `LINKED=false`:
 
@@ -382,9 +382,10 @@ A `preview` entry only reads (it may fetch). A `local-pwa` entry runs its config
 its configured checkout. Add `--dry-run` to see the plan first. It changes nothing.
 
 `repo_deploy.py` can wait longer than one Bash call allows: a `preview` entry polls up to its
-`timeout_s` (900 s by default) and a `local-pwa` entry's steps can run 30 minutes. So run the
-block with `run_in_background` and a stall watcher, and report only once `repo_deploy exit <n>`
-has printed. A stall (no output for about 10 minutes) is reported as a stall, never as done.
+`timeout_s` (900 s by default), and a `local-pwa` entry can wait up to 30 minutes for its
+checkout lock and then up to 30 minutes per step. So run the block with `run_in_background`
+and report only once `repo_deploy exit <n>` has printed. It prints nothing until it exits;
+silence is not a stall. It stops itself when its own time limit runs out.
 
 With `--no-tag` there is no tag: run the same python3 command by hand with `--merge` set to
 the main merge SHA you noted in step 4.
