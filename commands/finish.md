@@ -246,6 +246,7 @@ printf 'git -C %q worktree remove %q\n' "$MAIN_CHECKOUT" "$HERE"
 ### 4. Release Branch Finish
 
 In linked mode, prefer `scripts/git-flow-finish.sh` for release and hotfix when the repo has it and neither `--no-tag` nor `--no-delete` is set. The script handles linked worktrees, the GitHub release, and the version bump, and you still run step 4c after it finishes.
+With `--no-tag`, note the main merge SHA (`git rev-parse HEAD` right after the push to main) before you go on; step 4c needs it.
 
 For a manual finish with `LINKED=false`:
 
@@ -378,15 +379,15 @@ the block in the same call. Use the tag that step 4 or `scripts/git-flow-finish.
 This step adds no merge, tag or push of its own. The repo's `main` entry in
 `~/.claude/factory/deploy.json` (claude-code-config#1029) determines what `repo_deploy.py` does.
 A `preview` entry only reads (it may fetch). A `local-pwa` entry runs its configured steps in
-its configured checkout. Those steps are not capped by `--timeout`, so run the call in the
-background with a stall watcher for a `local-pwa` entry. Add `--dry-run` to see the plan
-first. It changes nothing.
+its configured checkout. Add `--dry-run` to see the plan first. It changes nothing.
 
-`--timeout 540` keeps the wait inside one Bash call. The tool allows 600 s.
+`repo_deploy.py` can wait longer than one Bash call allows: a `preview` entry polls up to its
+`timeout_s` (900 s by default) and a `local-pwa` entry's steps can run 30 minutes. So run the
+block with `run_in_background` and a stall watcher, and report only once `repo_deploy exit <n>`
+has printed. A stall (no output for about 10 minutes) is reported as a stall, never as done.
 
-With `--no-tag` there is no tag, so run the same command by hand with `--merge` set to the
-main merge SHA. Get it with `git rev-parse origin/main` right after step 4's push. Check
-with `git log -1 --format=%s origin/main` that it is the merge of the release or hotfix branch.
+With `--no-tag` there is no tag: run the same python3 command by hand with `--merge` set to
+the main merge SHA you noted in step 4.
 
 ```bash
 DEPLOY="$HOME/.claude/skills/ship-issue/scripts/repo_deploy.py"
@@ -395,7 +396,7 @@ if [ ! -f "$DEPLOY" ]; then
 elif [ -z "$VERSION" ]; then
   echo "repo_deploy skipped: VERSION is empty; set it to the tag just pushed"
 elif MAIN_SHA=$(git rev-parse --verify --quiet "refs/tags/$VERSION^0"); then
-  python3 "$DEPLOY" --branch main --merge "$MAIN_SHA" --repo . --timeout 540
+  python3 "$DEPLOY" --branch main --merge "$MAIN_SHA" --repo .
   echo "repo_deploy exit $?"
 else
   echo "repo_deploy skipped: no tag $VERSION; run it by hand with --merge <the main merge sha>"
@@ -415,6 +416,8 @@ Report each `repo_deploy:` line as it stands:
 For every other line and for the Sentry release checks (look up every release named in the
 printed org and environment with `find_releases`, treating any missing release as a failure),
 follow step 7 in `~/.claude/skills/ship-issue/references/live-deploy.md`.
+Where step 7 says to run step 6 again, re-run this step's block instead, and skip its
+ship-issue-only steps (the `live-deploy` log step and Phase 9).
 
 ### 5. Hotfix Branch Finish
 

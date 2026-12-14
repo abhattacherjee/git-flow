@@ -104,7 +104,7 @@ def test_step_4c_checks_the_release_tag_commit(deploy_check, version):
     result = run(version=version)
     assert result.returncode == 0, result.stderr
     assert json.loads(stub_log.read_text(encoding="utf-8")) == [
-        "--branch", "main", "--merge", release_sha, "--repo", ".", "--timeout", "540"
+        "--branch", "main", "--merge", release_sha, "--repo", "."
     ]
     assert "repo_deploy exit 5" in result.stdout
 
@@ -152,8 +152,14 @@ def test_step_4c_block_has_no_commit_word():
     assert re.search(r"commit", block, re.I) is None
 
 
+def test_step_4c_sets_no_timeout_cap():
+    block = re.search(r"```bash\n(.*?)```", _step_4c(), re.S)[1]
+    assert "--timeout" not in block
+
+
 def test_step_4c_names_this_steps_outcomes():
-    prose = _step_4c().split("```", 2)[2]
+    step = _step_4c()
+    prose = step.split("```", 2)[2]
     for outcome in (
         "Report each `repo_deploy:` line as it stands",
         "repo_deploy skipped",
@@ -171,12 +177,16 @@ def test_step_4c_names_this_steps_outcomes():
         "step 7",
     ):
         assert outcome in prose, outcome
+    for instruction in ("run_in_background", "stall", "step 6"):
+        assert instruction in step, instruction
 
 
 def test_release_finish_names_step_4c_after_script():
     text = FINISH.read_text(encoding="utf-8")
     release = text.split("### 4. Release Branch Finish", 1)[1].split("### 4a.", 1)[0]
-    assert "step 4c" in release
+    assert "you still run step 4c after it finishes" in release
+    assert "--no-tag" in release
+    assert "step 4c needs it" in release
 
 
 def test_hotfix_finish_names_step_4c():
