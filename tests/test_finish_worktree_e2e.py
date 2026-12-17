@@ -100,7 +100,7 @@ def _setup(root: Path, main_state: str = "clean", block_main: bool = False,
     return origin, repo, wt
 
 
-def _run(wt: Path, root: Path, branch_type: str = "release"):
+def _run(wt: Path, root: Path, branch_type: str = "release", extra_env=None):
     env = os.environ.copy()
     env["PATH"] = f"{REPO_ROOT}/tests/fixtures/bin:{env['PATH']}"
     env["MOCK_GH_STDOUT"] = "owner/repo"
@@ -115,6 +115,7 @@ def _run(wt: Path, root: Path, branch_type: str = "release"):
         env.pop(k, None)
     env["MOCK_GH_ARGS_FILE"] = str(root / "gh_args.log")
     env["MOCK_GH_REMOTE"] = str(root / "origin.git")
+    env.update(extra_env or {})
     return subprocess.run(["bash", str(SCRIPT), branch_type, VERSION],
                           cwd=wt, capture_output=True, text=True, env=env,
                           timeout=120)
@@ -301,6 +302,24 @@ def test_the_pr_fallback_works_from_a_linked_worktree(blocked):
     assert _git(wt, "rev-parse", "HEAD") == _git(origin, "rev-parse", "develop")
     args = (root / "gh_args.log").read_text()
     assert "pr merge 4242" in args, args
+
+
+def test_linked_backmerge_behind_prints_recovery(tmp_path):
+    origin, main_checkout, wt = _setup(tmp_path)
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text(REJECT_MAIN_HOOK.replace("refs/heads/main", "refs/heads/develop"))
+    hook.chmod(0o755)
+
+    result = _run(wt, tmp_path, extra_env={"MOCK_GH_BACKMERGE_STATE": "BEHIND"})
+
+    assert result.returncode != 0
+    assert "BEHIND" in result.stdout
+    assert PR_URL in result.stdout
+    assert str(main_checkout) in result.stdout
+    assert "git pull --ff-only origin develop" in result.stdout
+    assert f"git push origin --delete {SOURCE_BRANCH}" in result.stdout
+    assert "pr merge" not in (tmp_path / "gh_args.log").read_text()
+    _git(origin, "show-ref", "--verify", f"refs/heads/{SOURCE_BRANCH}")
 
 
 # ── helpers, sourced ──────────────────────────────────────────────

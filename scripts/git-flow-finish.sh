@@ -821,6 +821,25 @@ push_main_or_fallback() {
   fi
 }
 
+print_backmerge_recovery() {
+  local pr_url="$1" main_sha="$2" holder
+
+  holder=$(worktree_holding develop) || holder=""
+  printf 'Continue from the checkout that holds develop (%q):\n' "${holder:-$MAIN_CHECKOUT}"
+  printf '  git switch develop\n'
+  printf 'When GitHub allows the merge and the PR still targets develop:\n'
+  printf '  gh pr merge %q --merge --match-head-commit %q --delete-branch=false\n' "$pr_url" "$main_sha"
+  printf 'After the PR is merged:\n'
+  printf '  git pull --ff-only origin develop\n'
+  printf '  git fetch origin main develop\n'
+  printf '  git merge-base --is-ancestor origin/main origin/develop\n'
+  printf 'If the ancestry check passes, run scripts/bump-version.sh patch if present.\n'
+  printf 'Review and commit the version changes, then run:\n'
+  printf '  git push origin develop\n'
+  printf 'After the bump is published, delete the release branch if authorized:\n'
+  printf '  git branch -d %q\n  git push origin --delete %q\n' "$SOURCE_BRANCH" "$SOURCE_BRANCH"
+}
+
 merge_develop_via_pr() {
   local main_sha="$1" pr_url details base head sha state extra
 
@@ -842,11 +861,14 @@ merge_develop_via_pr() {
   [[ "$base" == develop && "$head" == main && "$sha" == "$main_sha" && "$extra" == false ]] ||
     die "Back-merge PR does not match the fetched main commit and develop base: $pr_url"
   if [[ "$state" == BEHIND ]]; then
+    print_backmerge_recovery "$pr_url" "$main_sha"
     die "Back-merge PR is BEHIND. Strict checks require an up-to-date head. Review $pr_url before continuing."
   fi
 
-  gh pr merge "$pr_url" --repo "$REPO" --merge --match-head-commit "$main_sha" --delete-branch=false ||
-    die "Back-merge PR could not be merged: $pr_url"
+  if ! gh pr merge "$pr_url" --repo "$REPO" --merge --match-head-commit "$main_sha" --delete-branch=false; then
+    print_backmerge_recovery "$pr_url" "$main_sha"
+    die "Back-merge PR could not be merged. Check whether strict protection or a pending check blocked it: $pr_url"
+  fi
 }
 
 # print_finish_summary — the closing report, including the "nothing gated this
@@ -1002,6 +1024,14 @@ if is_linked_worktree; then
   LINKED=true
 elif [[ $? -ne 1 ]]; then  # is_linked_worktree returns 1 for the main checkout and 2 for unresolved paths.
   die "Could not resolve the worktree paths"
+fi
+
+if ! $DRY_RUN && ! $LINKED; then
+  git fetch origin develop || die "Could not fetch develop for preflight"
+  if git show-ref --verify --quiet refs/heads/develop; then
+    git merge-base --is-ancestor refs/heads/develop origin/develop ||
+      die "Local develop differs from origin/develop. Preserve and reconcile local commits before continuing."
+  fi
 fi
 
 # ── Phase 1: Merge to Main ────────────────────────────────────────

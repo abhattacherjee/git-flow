@@ -265,6 +265,16 @@ def test_linked_blocks_are_valid_bash():
             subprocess.run(["bash", "-n"], input=block, text=True, check=True, capture_output=True)
 
 
+def test_linked_manual_release_back_merges_main_before_cleanup():
+    template = TEMPLATE.read_text(encoding="utf-8")
+    release = _bash_blocks(template.split("For a manual finish with `LINKED=true`:", 1)[1])[0]
+    backmerge, cleanup = release.split("# Cleanup", 1)
+    backmerge = backmerge.split("# Merge back to develop", 1)[1]
+    assert "git merge --no-ff origin/main" in backmerge
+    assert "git merge-base --is-ancestor origin/main origin/develop || exit $?" in backmerge
+    assert 'git push origin --delete "$CURRENT_BRANCH"' in cleanup
+
+
 def test_nonlinked_commands_match_origin_develop(feature_pr_block):
     template = TEMPLATE.read_text(encoding="utf-8")
     fallback = _bash_blocks(template.split("For `LINKED=false`:", 1)[1])[0]

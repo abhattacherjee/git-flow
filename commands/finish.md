@@ -315,7 +315,13 @@ git push origin --delete "$CURRENT_BRANCH" ||
   printf 'Could not delete remote branch %s\n' "$CURRENT_BRANCH" >&2
 ```
 
-If branch protection rejects the back-merge push, open or reuse a same-repository PR with `--head main --base develop`. Verify the PR's base, head and current head SHA. If GitHub reports `BEHIND`, stop with the PR URL and leave cleanup and the develop version bump pending. When GitHub allows the merge, use `--merge --match-head-commit <verified SHA> --delete-branch=false`. Fetch both refs and verify that `origin/main` is an ancestor of `origin/develop` before continuing. Bring the checkout to the published develop tip before the next version bump. If local develop diverged after the rejected push, stop with the two tips for the maintainer to reconcile.
+If branch protection rejects the back-merge push:
+
+1. Reuse an open same-repository PR from `main` to `develop` or open one with `gh pr create --head main --base develop`.
+2. Run `gh pr view <PR> --json baseRefName,headRefName,headRefOid,mergeStateStatus`. Verify the base is `develop`, the head is `main`, and the head SHA matches the fetched `origin/main`. If GitHub reports `BEHIND`, stop with the PR URL. The version bump and cleanup wait.
+3. When GitHub allows the merge, run `gh pr merge <PR> --merge --match-head-commit <verified SHA> --delete-branch=false`.
+4. In the checkout for `develop`, run `git pull --ff-only origin develop`. If it fails because the rejected push left a local merge commit, give the maintainer the local `develop` and published `origin/develop` SHAs to reconcile.
+5. Run `git fetch origin main develop` and `git merge-base --is-ancestor origin/main origin/develop`. Once ancestry is verified, finish the version bump and approved branch cleanup.
 
 In linked mode, continue on detached `HEAD` through step 4b, which syncs both refs after the final push.
 

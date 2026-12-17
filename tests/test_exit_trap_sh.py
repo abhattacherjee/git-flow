@@ -101,8 +101,8 @@ def _drive_signal(sig: int, tmp_path: Path, flag: str = "true", merged: str = "t
 # quietly becomes that pipe and the run reports whatever it likes. Measured
 # under a closed fd 1 — a probe reading /dev/fd/1 came back holding the
 # shell's own pending stdout, and the summary text turned up in the stderr
-# capture. A reader that exits immediately gives EPIPE against a descriptor
-# that stays real.
+# capture. Close the pipe's read end before starting Bash so the first
+# write always goes to a real pipe with no reader.
 BROKEN_PIPE_WRAPPER = """#!/usr/bin/env bash
 exec python3 - "$1" "$2" <<'PYTHON'
 import os

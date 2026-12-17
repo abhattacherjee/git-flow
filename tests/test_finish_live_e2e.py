@@ -62,7 +62,9 @@ def _git(repo: Path, *args: str) -> None:
 
 
 def _live_run(root: Path, block_main: bool = False, pr_base: str = "main",
-              extra_env: dict | None = None, block_develop: bool = False):
+              extra_env: dict | None = None, block_develop: bool = False,
+              develop_ahead: bool = False, reject_develop_reason: str | None = None,
+              local_develop: bool = True):
     repo = root / "repo"
     origin = root / "origin.git"
     repo.mkdir(parents=True)
@@ -82,6 +84,12 @@ def _live_run(root: Path, block_main: bool = False, pr_base: str = "main",
     _git(repo, "push", "-q", "origin", "main")
     _git(repo, "branch", "develop")
     _git(repo, "push", "-q", "origin", "develop")
+    if not local_develop:
+        _git(repo, "branch", "-d", "develop")
+    if develop_ahead:
+        _git(repo, "switch", "develop")
+        _git(repo, "commit", "--allow-empty", "-m", "Local develop commit")
+        _git(repo, "switch", "main")
 
     _git(repo, "checkout", "-q", "-b", SOURCE_BRANCH)
     (repo / "g.txt").write_text("y\n")
@@ -92,7 +100,10 @@ def _live_run(root: Path, block_main: bool = False, pr_base: str = "main",
     if block_main or block_develop:
         hook = origin / "hooks" / "pre-receive"
         rejected_ref = "main" if block_main else "develop"
-        hook.write_text(REJECT_MAIN_HOOK.replace("refs/heads/main", f"refs/heads/{rejected_ref}"))
+        script = REJECT_MAIN_HOOK.replace("refs/heads/main", f"refs/heads/{rejected_ref}")
+        if reject_develop_reason:
+            script = script.replace("protected branch hook declined", reject_develop_reason)
+        hook.write_text(script)
         hook.chmod(0o755)
 
     env = os.environ.copy()
@@ -180,6 +191,65 @@ def test_origin_develop_contains_all_of_main(pushed):
         ["git", "-C", str(origin), "log", "--oneline", "develop..main"], text=True
     )
     assert missing == ""
+    second_parent, main_sha = subprocess.check_output(
+        ["git", "-C", str(origin), "rev-parse", "develop^2", "main"], text=True
+    ).splitlines()
+    assert second_parent == main_sha
+
+
+def test_local_develop_ahead_stops_before_publishing_main(tmp_path):
+    result, _repo, origin, args = _live_run(tmp_path, develop_ahead=True)
+    assert result.returncode != 0
+    assert "Local develop differs from origin/develop" in result.stdout
+    assert subprocess.check_output(
+        ["git", "-C", str(origin), "log", "-1", "--format=%s", "main"], text=True
+    ).strip() == "init"
+    assert "release create" not in args.read_text()
+
+
+def test_release_can_start_without_a_local_develop_branch(tmp_path):
+    result, _repo, origin, _args = _live_run(tmp_path, local_develop=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    _git(origin, "merge-base", "--is-ancestor", "main", "develop")
+
+
+def test_other_develop_push_rejection_does_not_open_a_pr(tmp_path):
+    result, _repo, _origin, args = _live_run(
+        tmp_path, block_develop=True, reject_develop_reason="remote policy service unavailable",
+    )
+    assert result.returncode != 0
+    assert "Failed to push back-merge to origin/develop" in result.stdout
+    assert "remote policy service unavailable" in result.stderr
+    assert "pr create" not in args.read_text()
+
+
+@pytest.mark.parametrize("field,value", [("BASE", "main"), ("HEAD", "release/v1.2.3"), ("SHA", "0" * 40)])
+def test_mismatched_backmerge_pr_stops_before_merge(tmp_path, field, value):
+    result, _repo, origin, args = _live_run(
+        tmp_path, block_develop=True,
+        extra_env={"MOCK_GH_BACKMERGE_STATE": "CLEAN", f"MOCK_GH_BACKMERGE_{field}": value},
+    )
+    assert result.returncode != 0
+    assert "does not match the fetched main commit and develop base" in result.stdout
+    assert "pr merge" not in args.read_text()
+    _git(origin, "show-ref", "--verify", f"refs/heads/{SOURCE_BRANCH}")
+
+
+def test_failed_backmerge_pr_prints_recovery_and_retains_source(tmp_path):
+    result, _repo, origin, args = _live_run(
+        tmp_path, block_develop=True,
+        extra_env={"MOCK_GH_BACKMERGE_STATE": "CLEAN", "MOCK_GH_EXIT_PR_MERGE": "1"},
+    )
+    assert result.returncode != 0
+    assert "Back-merge PR could not be merged" in result.stdout
+    assert "strict protection or a pending check" in result.stdout
+    assert PR_URL in result.stdout
+    assert "git pull --ff-only origin develop" in result.stdout
+    assert "scripts/bump-version.sh patch" in result.stdout
+    assert "git push origin develop" in result.stdout
+    assert f"git push origin --delete {SOURCE_BRANCH}" in result.stdout
+    assert f"pr merge {PR_URL}" in args.read_text()
+    _git(origin, "show-ref", "--verify", f"refs/heads/{SOURCE_BRANCH}")
 
 
 def test_protected_develop_leaves_a_main_headed_pr_when_behind(tmp_path):
@@ -190,6 +260,10 @@ def test_protected_develop_leaves_a_main_headed_pr_when_behind(tmp_path):
     assert result.returncode != 0
     assert "BEHIND" in result.stdout
     assert PR_URL in result.stdout
+    assert "git switch develop" in result.stdout
+    assert "git pull --ff-only origin develop" in result.stdout
+    assert "scripts/bump-version.sh patch" in result.stdout
+    assert f"git push origin --delete {SOURCE_BRANCH}" in result.stdout
     calls = args.read_text().splitlines()
     assert any("pr create" in call and "--base develop" in call
                and "--head main" in call for call in calls)
