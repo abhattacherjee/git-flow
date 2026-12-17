@@ -62,7 +62,7 @@ def _git(repo: Path, *args: str) -> None:
 
 
 def _live_run(root: Path, block_main: bool = False, pr_base: str = "main",
-              extra_env: dict | None = None):
+              extra_env: dict | None = None, block_develop: bool = False):
     repo = root / "repo"
     origin = root / "origin.git"
     repo.mkdir(parents=True)
@@ -89,9 +89,10 @@ def _live_run(root: Path, block_main: bool = False, pr_base: str = "main",
     _git(repo, "commit", "-q", "--no-verify", "-m", "feat: something")
     _git(repo, "push", "-q", "origin", SOURCE_BRANCH)
 
-    if block_main:
+    if block_main or block_develop:
         hook = origin / "hooks" / "pre-receive"
-        hook.write_text(REJECT_MAIN_HOOK)
+        rejected_ref = "main" if block_main else "develop"
+        hook.write_text(REJECT_MAIN_HOOK.replace("refs/heads/main", f"refs/heads/{rejected_ref}"))
         hook.chmod(0o755)
 
     env = os.environ.copy()
@@ -116,6 +117,7 @@ def _live_run(root: Path, block_main: bool = False, pr_base: str = "main",
     # so this file is the only place a wrong flag can show up.
     args_file = root / "gh_args.log"
     env["MOCK_GH_ARGS_FILE"] = str(args_file)
+    env["MOCK_GH_REMOTE"] = str(origin)
     env.update(extra_env or {})
 
     result = subprocess.run(
@@ -169,6 +171,47 @@ def test_the_pushed_main_carries_the_release(pushed):
         ["git", "-C", str(repo), "log", "--format=%s", remote_main],
         check=True, capture_output=True, text=True).stdout
     assert "feat: something" in contains, contains
+
+
+def test_origin_develop_contains_all_of_main(pushed):
+    result, _repo, origin, _args = pushed
+    assert result.returncode == 0, result.stdout + result.stderr
+    missing = subprocess.check_output(
+        ["git", "-C", str(origin), "log", "--oneline", "develop..main"], text=True
+    )
+    assert missing == ""
+
+
+def test_protected_develop_leaves_a_main_headed_pr_when_behind(tmp_path):
+    result, _repo, origin, args = _live_run(
+        tmp_path, block_develop=True,
+        extra_env={"MOCK_GH_STDOUT_PR_VIEW": "develop", "MOCK_GH_BACKMERGE_STATE": "BEHIND"},
+    )
+    assert result.returncode != 0
+    assert "BEHIND" in result.stdout
+    assert PR_URL in result.stdout
+    calls = args.read_text().splitlines()
+    assert any("pr create" in call and "--base develop" in call
+               and "--head main" in call for call in calls)
+    assert not any("pr merge" in call for call in calls)
+    _git(origin, "show-ref", "--verify", f"refs/heads/{SOURCE_BRANCH}")
+
+
+def test_protected_develop_merges_main_with_a_merge_commit(tmp_path):
+    result, _repo, origin, args = _live_run(
+        tmp_path, block_develop=True, extra_env={"MOCK_GH_BACKMERGE_STATE": "CLEAN"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = args.read_text().splitlines()
+    assert any(call.startswith(f"pr merge {PR_URL} ") and " --merge " in call
+               and " --match-head-commit " in call for call in calls)
+    history = subprocess.check_output(
+        ["git", "-C", str(origin), "rev-list", "--parents", "-1", "develop"], text=True
+    ).split()
+    assert len(history) == 3
+    assert history[-1] == subprocess.check_output(
+        ["git", "-C", str(origin), "rev-parse", "main"], text=True
+    ).strip()
 
 
 def test_the_run_bumps_develop_to_the_next_patch(pushed):

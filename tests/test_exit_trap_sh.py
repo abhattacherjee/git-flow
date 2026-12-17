@@ -104,8 +104,18 @@ def _drive_signal(sig: int, tmp_path: Path, flag: str = "true", merged: str = "t
 # capture. A reader that exits immediately gives EPIPE against a descriptor
 # that stays real.
 BROKEN_PIPE_WRAPPER = """#!/usr/bin/env bash
-bash "$1" 2>"$2" | head -n 0
-exit "${PIPESTATUS[0]}"
+exec python3 - "$1" "$2" <<'PYTHON'
+import os
+import subprocess
+import sys
+
+reader, writer = os.pipe()
+os.close(reader)
+with open(sys.argv[2], "w") as err:
+    result = subprocess.run(["bash", sys.argv[1]], stdout=writer, stderr=err)
+os.close(writer)
+raise SystemExit(128 - result.returncode if result.returncode < 0 else result.returncode)
+PYTHON
 """
 
 # Closing stderr is a different matter and IS sound here: nothing in this

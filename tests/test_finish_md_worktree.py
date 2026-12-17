@@ -279,7 +279,7 @@ def test_nonlinked_commands_match_origin_develop(feature_pr_block):
     def stripped_lines(block):
         return [line.strip() for line in block.strip().splitlines()]
 
-    # Golden blocks from origin/develop:commands/finish.md before #32.
+    # Feature blocks are unchanged since #32. The release block back-merges main (#62).
     assert stripped_lines(else_body(feature_pr_block)) == stripped_lines(
         '''
         gh pr merge $PR_NUMBER --squash --delete-branch
@@ -322,13 +322,15 @@ def test_nonlinked_commands_match_origin_develop(feature_pr_block):
         git push origin main --tags
 
         # Merge back to develop
-        git checkout develop
-        git pull origin develop
-        git merge --no-ff release/$VERSION -m "Merge release/$VERSION back into develop
+        git fetch origin main develop || exit $?
+        git checkout develop || exit $?
+        git pull --ff-only origin develop || exit $?
+        git merge --no-ff origin/main -m "Merge main into develop after $VERSION
 
-        Co-Authored-By: Claude <noreply@anthropic.com>"
-        git push origin develop
-        git fetch --prune origin   # drop stale remote-tracking refs for deleted branches
+        Co-Authored-By: Claude <noreply@anthropic.com>" || exit $?
+        git push origin develop || exit $?
+        git fetch --prune origin || exit $?
+        git merge-base --is-ancestor origin/main origin/develop || exit $?
 
         # Cleanup (unless --no-delete)
         git branch -d release/$VERSION
