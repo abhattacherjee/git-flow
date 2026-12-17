@@ -532,7 +532,7 @@ def test_shell_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
     "cat <<EOF | (bash)\ngh pr create --base main\nEOF",
     ". /dev/stdin <<EOF\ngh pr create --base main\nEOF",
     "fish <<EOF\ngh pr create --base main\nEOF",
-    "bash <<EOF\necho \\$(date)\ngh pr create --base main\nEOF",
+    "bash <<EOF\necho \\$(gh pr create --base main)\nEOF",
     "cat > x.sh <<EOF\ngh pr create --base main\nEOF\nbash x.sh",
     "{ bash; } <<EOF\ngh pr create --base main\nEOF",
     "bash < <(cat <<EOF\ngh pr create --base main\nEOF\n)",
@@ -551,6 +551,27 @@ def test_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
     assert code == 0
     assert "Traceback" not in err
     _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash <<EOF\n\\$(gh pr create --base main)\nEOF",
+    "bash <<EOF\necho \\`gh pr create --base main\\`\nEOF",
+], ids=["standalone-dollar", "backticks"])
+def test_unquoted_heredoc_escaped_substitution_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash <<'EOF'\necho \\$(gh pr create --base main)\nEOF",
+    "bash <<'EOF'\n\\$(gh pr create --base main)\nEOF",
+    "bash <<'EOF'\necho \\`gh pr create --base main\\`\nEOF",
+    "cat <<EOF\necho \\$(date)\nEOF",
+], ids=["quoted-echo-dollar", "quoted-standalone-dollar", "quoted-backticks", "unrelated"])
+def test_heredoc_escaped_substitution_allowed(cmd, feature_repo, gh_stub, run_hook):
+    _assert_allow(*run_hook(_payload(cmd), feature_repo))
 
 
 @pytest.mark.parametrize("cmd", [
@@ -589,7 +610,8 @@ def test_unterminated_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_
 @pytest.mark.parametrize("cmd", [
     "cat" + " <<EOF" * 330 + "\ngh pr create --base main",
     "echo $(" * 330 + "gh pr merge 42" + ")" * 330,
-], ids=["stacked-unterminated-heredocs", "nested-substitutions"])
+    "echo $(" * 40 + "g''h pr create --base main" + ")" * 40,
+], ids=["stacked-unterminated-heredocs", "nested-substitutions", "quoted-gh"])
 def test_deep_pr_command_denied(cmd, feature_repo, gh_stub, run_hook):
     code, out, err = run_hook(_payload(cmd), feature_repo)
     assert code == 0
@@ -597,9 +619,12 @@ def test_deep_pr_command_denied(cmd, feature_repo, gh_stub, run_hook):
     _assert_deny(out, "nested too deeply to check", "Simplify")
 
 
-def test_deep_command_without_pr_allowed(feature_repo, gh_stub, run_hook):
+def test_deep_command_without_pr_denied(feature_repo, gh_stub, run_hook):
     cmd = "cat" + " <<EOF" * 330 + "\necho done"
-    _assert_allow(*run_hook(_payload(cmd), feature_repo))
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "nested too deeply to check")
 
 
 def test_create_repo_flag_after_pr_denied(feature_repo, gh_stub, run_hook):

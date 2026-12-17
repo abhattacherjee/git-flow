@@ -8,7 +8,8 @@ Git Flow base-branch matrix:
     release/*  ->  main OR develop       (release PR + back-merge)
 
 Reads PreToolUse JSON from stdin. Emits a deny payload to stdout when the
-command would create or merge a PR with the wrong base; exits 0 otherwise.
+command would create or merge a PR with the wrong base or exceeds the scan's
+nesting limit.
 
 Exit code is always 0 — the deny decision is conveyed via JSON on stdout
 (PreToolUse's `permissionDecision` contract), not via exit code. Internal
@@ -113,7 +114,6 @@ _HEREDOC_RE = re.compile(
 )
 _REDIRECT_RE = re.compile(r"&>>?|>>|>&|<&|<>|>\||[<>]")
 _MAX_SCAN_DEPTH = 32
-_DEEP_PR_RE = re.compile(r"\bgh\b[\s\S]*\bpr\b[\s\S]*\b(create|merge)\b")
 
 
 class _ScanTooDeep(Exception):
@@ -629,7 +629,9 @@ def _gh_pr_targets(
     if expanding_body:
         # Check expansions first, then read the expanded body if it is a script.
         if expanding_body == "expanding_script":
-            targets.extend(_script_targets("".join(words), subcommand, depth=depth))
+            # Bash removes one layer of heredoc escapes before the shell reads it.
+            body = re.sub(r"\\([$`\\])", r"\1", "".join(words))
+            targets.extend(_script_targets(body, subcommand, depth=depth))
         return targets
     chunks.append("".join(words))
     commands.append(chunks)
@@ -648,7 +650,7 @@ def _gh_pr_targets(
 
 
 def dispatch(cmd: str) -> Decision:
-    """Validate every gh pr create/merge segment in a command chain."""
+    """Validate PR commands in the chain and deny commands that exceed the scan limit."""
     cwd = extract_cwd(cmd)
     try:
         for segment in split_command_chain(cmd):
@@ -661,8 +663,7 @@ def dispatch(cmd: str) -> Decision:
                 if not d.allow:
                     return d
     except _ScanTooDeep:
-        if _DEEP_PR_RE.search(cmd):
-            return Decision(allow=False, reason="Command is nested too deeply to check. Simplify it and retry.")
+        return Decision(allow=False, reason="Command is nested too deeply to check. Simplify it and retry.")
     return Decision(allow=True)
 
 
