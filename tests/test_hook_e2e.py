@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 def _payload(cmd: str) -> dict:
     return {"tool_name": "Bash", "tool_input": {"command": cmd}}
@@ -22,6 +24,12 @@ def _assert_deny(stdout: str, *needles: str) -> dict:
         assert n in reason, f"missing {n!r} in {reason!r}"
     assert parsed["hookSpecificOutput"]["permissionDecision"] == "deny"
     return parsed
+
+
+def _assert_allow(code: int, out: str, err: str) -> None:
+    assert code == 0
+    assert out == ""
+    assert "Traceback" not in err
 
 
 # 1
@@ -281,9 +289,7 @@ def test_env_prefix_denied(temp_git_repo, gh_stub, run_hook):
 def test_if_then_prefix_denied(temp_git_repo, gh_stub, run_hook):
     """'if true; then gh pr create --base main; fi' must be denied on feature/* head.
 
-    The outer split_command_chain splits on ';', so 'then gh pr create --base main'
-    becomes one segment. The _invokes_gh_pr helper must find the triple ['gh','pr',
-    'create'] as consecutive tokens even though 'then' precedes it.
+    The shell keyword 'then' precedes the invocation in this segment.
     """
     repo = temp_git_repo(branches=["main", "develop", "feature/foo"], head="feature/foo")
     code, out, err = run_hook(
@@ -325,3 +331,337 @@ def test_create_bslash_newline_continuation_blocked(temp_git_repo, gh_stub, run_
     code, out, err = run_hook(_payload(cmd), repo)
     assert code == 0
     _assert_deny(out, "BLOCKED")
+
+
+@pytest.fixture
+def feature_repo(temp_git_repo):
+    return temp_git_repo(branches=["main", "develop", "feature/x"], head="feature/x")
+
+
+def test_create_base_from_quoted_substitution_warns_and_allows(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base "$(git rev-parse --abbrev-ref HEAD)" --title t'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+    assert "shell expansion" in err
+
+
+def test_create_base_from_bare_substitution_warns_and_allows(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base $(echo develop) --title t'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+    assert "shell expansion" in err
+
+
+def test_create_base_from_backtick_substitution_warns_and_allows(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base `echo develop` --title t'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+    assert "shell expansion" in err
+
+
+def test_create_title_substitution_wrong_base_still_denied(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base main --title "$(git log -1 --format=%s)"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_create_global_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    cmd = "gh --repo owner/repo pr create --base main --title t"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_create_global_short_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    cmd = "gh -R owner/repo pr create --base main --title t"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_create_global_repo_equals_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    cmd = "gh --repo=owner/repo pr create --base main --title t"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_create_in_double_quoted_dollar_substitution_denied(feature_repo, gh_stub, run_hook):
+    cmd = 'echo "PR: $(gh pr create --base main --title t)"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_create_in_double_quoted_backtick_substitution_denied(feature_repo, gh_stub, run_hook):
+    cmd = 'echo "PR: `gh pr create --base main --title t`"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_merge_global_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = "gh -R owner/repo pr merge 42 --squash"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_merge_global_long_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = "gh --repo owner/repo pr merge 42"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_merge_in_double_quoted_substitution_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = 'echo "$(gh pr merge 42 --squash)"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_merge_after_allowed_create_in_pipe_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = "gh pr create --base develop | gh pr merge 42"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_commit_message_with_base_main_mention_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'git commit -m "gh pr create --base main"'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+def test_body_mentions_wrong_base_create_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base develop --title t --body "never run gh pr create --base main"'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+def test_single_quoted_substitution_allowed(feature_repo, gh_stub, run_hook):
+    cmd = "echo '$(gh pr create --base main)'"
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+def test_escaped_backtick_in_double_quotes_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'git commit -m "use \\`gh pr create --base main\\`"'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+def test_create_correct_base_in_double_quoted_substitution_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'echo "PR: $(gh pr create --base develop --title t)"'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo $(gh pr create --base develop)",
+    "echo $(gh pr create --base develop --title t)",
+])
+def test_create_correct_base_in_bare_substitution_allowed(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+@pytest.mark.parametrize("cmd", [
+    'echo "$(gh pr create --base develop',
+    'echo "`gh pr create --base develop',
+])
+def test_unclosed_substitution_does_not_crash(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh -R owner/repo pr merge 42",
+    "gh -Rowner/repo pr merge 42",
+    "gh -R=owner/repo pr merge 42",
+    "gh pr merge 42 -Rowner/repo",
+    "gh pr --repo owner/repo merge 42",
+    "gh pr merge 42 -R owner/repo",
+    "gh pr merge 42 --repo=owner/repo",
+    "gh pr merge 42 --repo owner/repo",
+])
+def test_merge_views_pr_in_selected_repo(cmd, feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    code, out, _ = run_hook(_payload(cmd), feature_repo, {"MOCK_GH_ARGS_FILE": str(log)})
+    assert code == 0
+    _assert_deny(out, "PR #42")
+    assert log.read_text().splitlines() == [
+        "pr view 42 --json baseRefName,headRefName --repo owner/repo",
+    ]
+
+
+def test_merge_resolves_branch_in_selected_repo(feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    env = {"MOCK_GH_ARGS_FILE": str(log), "MOCK_GH_STDOUT_PR_LIST": '[{"number":42}]'}
+    code, out, _ = run_hook(_payload("gh --repo=owner/repo pr merge"), feature_repo, env)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+    assert log.read_text().splitlines() == [
+        "pr list --head feature/x --json number --repo owner/repo",
+        "pr view 42 --json baseRefName,headRefName --repo owner/repo",
+    ]
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash <<'EOF'\ngh pr create --base main\nEOF",
+    "cat <<EOF | bash\ngh pr create --base main\nEOF",
+    "cat <<'EOF'|/bin/sh\ngh pr create --base main\nEOF",
+    "sh <<EOF\necho '$(gh pr create --base main)'\nEOF",
+], ids=["quoted", "pipeline", "shell-path", "opener-expansion"])
+def test_shell_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat <<EOF |& bash\ngh pr create --base main\nEOF",
+    "cat <<EOF | (bash)\ngh pr create --base main\nEOF",
+    ". /dev/stdin <<EOF\ngh pr create --base main\nEOF",
+    "fish <<EOF\ngh pr create --base main\nEOF",
+    "bash <<EOF\necho \\$(gh pr create --base main)\nEOF",
+    "cat > x.sh <<EOF\ngh pr create --base main\nEOF\nbash x.sh",
+    "{ bash; } <<EOF\ngh pr create --base main\nEOF",
+    "bash < <(cat <<EOF\ngh pr create --base main\nEOF\n)",
+    "bash <<-EOF\n\tgh pr create --base main\n\tEOF",
+    "zsh <<EOF\ngh pr create --base main\nEOF",
+    "bash -s <<EOF\ngh pr create --base main\nEOF",
+    "env bash <<EOF\ngh pr create --base main\nEOF",
+    "cat <<EOF | bash -\ngh pr create --base main\nEOF",
+], ids=[
+    "pipe-stderr", "pipe-subshell", "source-stdin", "fish", "escaped-dollar",
+    "write-script", "command-group", "process-substitution", "strip-tabs",
+    "zsh", "bash-s", "env-bash", "pipe-bash-stdin",
+])
+def test_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash <<EOF\n\\$(gh pr create --base main)\nEOF",
+    "bash <<EOF\necho \\`gh pr create --base main\\`\nEOF",
+], ids=["standalone-dollar", "backticks"])
+def test_unquoted_heredoc_escaped_substitution_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash <<'EOF'\necho \\$(gh pr create --base main)\nEOF",
+    "bash <<'EOF'\n\\$(gh pr create --base main)\nEOF",
+    "bash <<'EOF'\necho \\`gh pr create --base main\\`\nEOF",
+    "cat <<EOF\necho \\$(date)\nEOF",
+], ids=["quoted-echo-dollar", "quoted-standalone-dollar", "quoted-backticks", "unrelated"])
+def test_heredoc_escaped_substitution_allowed(cmd, feature_repo, gh_stub, run_hook):
+    _assert_allow(*run_hook(_payload(cmd), feature_repo))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat <<'EOF' > notes.md\ngh pr create --base main\nEOF",
+    "bash --version; cat <<'EOF'\ngh pr create --base main\nEOF",
+    "cat <<'EOF'; bash --version\ngh pr create --base main\nEOF",
+    "cat <<'EOF' #/bin/bash\ngh pr create --base main\nEOF",
+    "cat <<'EOF' > bash\ngh pr create --base main\nEOF",
+], ids=["file", "preceding-shell", "following-shell", "comment", "file-named-bash"])
+def test_top_level_heredoc_mention_denied_like_develop(cmd, feature_repo, gh_stub, run_hook):
+    """Denying mentions in top-level heredocs matches origin/develop and is tracked in git-flow#29."""
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr create --base develop --body \"$(cat <<'EOF'\nnever run gh pr create --base main\nEOF\n)\"",
+], ids=["pr-body"])
+def test_literal_heredoc_allowed(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+@pytest.mark.parametrize("cmd", [
+    "((y = x<<2))\ngh pr create --base main",
+    "cat <<EOF\nunterminated\ngh pr create --base main",
+], ids=["arithmetic-shift", "missing-terminator"])
+def test_unterminated_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat" + " <<EOF" * 330 + "\ngh pr create --base main",
+    "echo $(" * 330 + "gh pr merge 42" + ")" * 330,
+    "echo $(" * 40 + "g''h pr create --base main" + ")" * 40,
+], ids=["stacked-unterminated-heredocs", "nested-substitutions", "quoted-gh"])
+def test_deep_pr_command_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "nested too deeply to check", "Simplify")
+
+
+def test_deep_command_without_pr_denied(feature_repo, gh_stub, run_hook):
+    cmd = "cat" + " <<EOF" * 330 + "\necho done"
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "nested too deeply to check")
+
+
+def test_create_repo_flag_after_pr_denied(feature_repo, gh_stub, run_hook):
+    code, out, _ = run_hook(_payload("gh pr -R o/r create --base main"), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_unclosed_substitution_wrong_base_denied(feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload('echo "$(gh pr create --base main'), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr create > /tmp/out --base develop --title t",
+    "gh pr create --base develop --title t 2>&1",
+    "gh pr > 'output file' create --base develop",
+])
+def test_create_with_redirection_allowed(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    _assert_allow(code, out, err)
+
+
+def test_create_with_redirection_wrong_base_denied(feature_repo, gh_stub, run_hook):
+    cmd = "gh pr create > /tmp/out --base main --title t"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("redir", [
+    "2>/dev/null", "<input", '>>"a b"', ">&2", "<&0", "&>log", "<>file", ">|out",
+])
+def test_merge_with_redirection_denies_named_pr(redir, feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    code, out, _ = run_hook(_payload(f"gh pr merge {redir} 42"), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")

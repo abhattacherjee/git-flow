@@ -506,43 +506,110 @@ def test_extract_cwd_with_quoted_path(tmp_path, monkeypatch):
     assert hook.extract_cwd(f'cd "{tmp_path}" && gh pr create') == str(tmp_path)
 
 
-# _invokes_gh_pr helper (issue #18: quote-aware command boundary detection) -----
+# PR target extraction -------------------------------------------------------
+
+def test_merge_target_preserves_global_repo():
+    assert hook._gh_pr_targets("gh -R o/r pr merge 42 --squash", "merge") == [
+        "gh pr merge 42 --squash --repo o/r"
+    ]
+
+
+def test_create_target_excludes_substitution_delimiters():
+    assert hook._gh_pr_targets("echo $(gh pr create --base develop)", "create") == [
+        "gh pr create --base develop"
+    ]
+
+
+def test_view_with_global_repo_has_no_create_target():
+    assert hook._gh_pr_targets("gh --repo o/r pr view 1", "create") == []
+
+
+def test_nested_and_chained_substitutions_preserve_argument_boundaries():
+    cmd = '''echo "$(echo "$(gh pr create --title ')' --base develop)"; gh pr create --base main)"'''
+    assert hook._gh_pr_targets(cmd, "create") == [
+        "gh pr create --title ')' --base develop",
+        "gh pr create --base main",
+    ]
+
+
+def test_quoted_chain_separator_does_not_expose_literal_substitution():
+    with _patch_branch_state(branch="feature/x"):
+        assert hook.dispatch("echo 'text; $(gh pr create --base main)'").allow
+
+
+def test_completed_substitution_survives_outer_shlex_error():
+    cmd = 'echo "$(gh -R o/r pr merge 42)" "'
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 42 --repo o/r"]
+
+
+def test_unbalanced_outer_target_preserves_raw_legacy_match():
+    cmd = 'gh pr merge 42 --body "$(gh pr merge 7)'
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 7", cmd]
+
+
+def test_escaped_dollar_in_double_quotes_is_literal():
+    assert hook._gh_pr_targets(r'echo "\$(gh pr create --base main)"', "create") == []
+
+
+def test_bare_escaped_dollar_is_literal():
+    assert hook._gh_pr_targets(r"echo \$(gh pr create --base main)", "create") == []
+
+
+def test_only_substitutions_run_in_expanding_heredoc():
+    """Inside a double-quoted $(...), an unquoted heredoc body is data except its substitutions."""
+    cmd = 'echo "$(cat <<EOF\nmention gh pr merge 1; here\'s $(gh pr merge 2) and `gh pr merge 3`\nEOF\n)"'
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 2", "gh pr merge 3"]
+
+
+def test_quoted_heredoc_does_not_expand_substitutions():
+    """Inside a double-quoted $(...), a quoted heredoc body is pure data."""
+    cmd = "echo \"$(cat <<'EOF'\n$(gh pr merge 1)\nEOF\n)\"; gh pr merge 2"
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 2"]
+
+
+def test_top_level_heredoc_body_is_scanned_as_commands():
+    """Option C (#23): outside a double-quoted $(...), every heredoc body is commands."""
+    cmd = "cat <<'EOF'\ngh pr merge 1\nEOF\ngh pr merge 2"
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 1", "gh pr merge 2"]
+
+
+# PR target detection (issue #18: quote-aware command boundary detection) -----
 
 def test_invokes_gh_pr_plain_create_true():
     """Bare 'gh pr create' at segment start is detected."""
-    assert hook._invokes_gh_pr("gh pr create --base develop", "create") is True
+    assert bool(hook._gh_pr_targets("gh pr create --base develop", "create")) is True
 
 
 def test_invokes_gh_pr_plain_merge_true():
     """Bare 'gh pr merge' at segment start is detected."""
-    assert hook._invokes_gh_pr("gh pr merge 42", "merge") is True
+    assert bool(hook._gh_pr_targets("gh pr merge 42", "merge")) is True
 
 
 def test_invokes_gh_pr_body_with_title_arg_false():
     """'gh pr create' inside a quoted --body (with --title present) must NOT be detected."""
-    assert hook._invokes_gh_pr(
+    assert bool(hook._gh_pr_targets(
         'gh issue create --title x --body "next: gh pr create --base main"', "create"
-    ) is False
+    )) is False
 
 
 def test_invokes_gh_pr_env_var_prefix_true():
     """VAR=val prefix before 'gh pr create' is an env assignment, not a command."""
-    assert hook._invokes_gh_pr("VAR=1 gh pr create", "create") is True
+    assert bool(hook._gh_pr_targets("VAR=1 gh pr create", "create")) is True
 
 
 def test_invokes_gh_pr_pipe_prefix_true():
     """'gh pr create' after a pipe '|' token is at a command boundary."""
-    assert hook._invokes_gh_pr("foo | gh pr create", "create") is True
+    assert bool(hook._gh_pr_targets("foo | gh pr create", "create")) is True
 
 
 def test_invokes_gh_pr_view_subcommand_false():
     """'gh pr view' does not match 'create' subcommand."""
-    assert hook._invokes_gh_pr("gh pr view 42", "create") is False
+    assert bool(hook._gh_pr_targets("gh pr view 42", "create")) is False
 
 
 def test_invokes_gh_pr_edit_subcommand_false():
     """'gh pr edit' does not match 'merge' subcommand."""
-    assert hook._invokes_gh_pr("gh pr edit 42 --base develop", "merge") is False
+    assert bool(hook._gh_pr_targets("gh pr edit 42 --base develop", "merge")) is False
 
 
 def test_invokes_gh_pr_unbalanced_quotes_falls_back():
@@ -551,11 +618,11 @@ def test_invokes_gh_pr_unbalanced_quotes_falls_back():
     When shlex cannot parse the segment (unbalanced quote), the helper falls
     back to the legacy whitespace-anchored regex.  If 'gh pr merge' appears at
     the start (where it IS preceded by a space in ' ' + segment), the legacy
-    regex fires and the function returns True.
+    regex fires and the function returns the raw target.
     """
     # 'gh pr merge 42 --body "unclosed' — shlex fails on the unclosed double
     # quote, but the legacy regex matches 'gh pr merge' at the segment start.
-    assert hook._invokes_gh_pr('gh pr merge 42 --body "unclosed', "merge") is True
+    assert bool(hook._gh_pr_targets('gh pr merge 42 --body "unclosed', "merge")) is True
 
 
 # dispatch: issue #18 false-positive guards ------------------------------------
@@ -586,39 +653,39 @@ def test_dispatch_pipe_with_real_create_denied(monkeypatch):
     assert d.allow is False
 
 
-# _invokes_gh_pr: issue #18 false-NEGATIVE regressions (prefix forms) ---------
+# PR target detection: issue #18 false-NEGATIVE regressions (prefix forms) ---------
 # These must ALL return True — the old boundary model missed them.
 
 def test_invokes_gh_pr_sudo_prefix_true():
     """'sudo gh pr create' — sudo is a prefix, not a control op. Must match."""
-    assert hook._invokes_gh_pr("sudo gh pr create", "create") is True
+    assert bool(hook._gh_pr_targets("sudo gh pr create", "create")) is True
 
 
 def test_invokes_gh_pr_time_prefix_true():
     """'time gh pr create' — time is a timing prefix. Must match."""
-    assert hook._invokes_gh_pr("time gh pr create", "create") is True
+    assert bool(hook._gh_pr_targets("time gh pr create", "create")) is True
 
 
 def test_invokes_gh_pr_env_token_prefix_true():
     """'env GH_TOKEN=x gh pr create' — env-var token before command. Must match."""
-    assert hook._invokes_gh_pr("env GH_TOKEN=x gh pr create", "create") is True
+    assert bool(hook._gh_pr_targets("env GH_TOKEN=x gh pr create", "create")) is True
 
 
 def test_invokes_gh_pr_pipe_glued_true():
     """'foo|gh pr create' — no spaces around pipe. Must match (punctuation_chars splits |)."""
-    assert hook._invokes_gh_pr("foo|gh pr create", "create") is True
+    assert bool(hook._gh_pr_targets("foo|gh pr create", "create")) is True
 
 
 # These must STILL return False (regression guard for #18 true-negative fixes).
 
 def test_invokes_gh_pr_quoted_commit_message_false():
     """'git commit -m "gh pr create"' — quoted string must NOT match."""
-    assert hook._invokes_gh_pr('git commit -m "gh pr create"', "create") is False
+    assert bool(hook._gh_pr_targets('git commit -m "gh pr create"', "create")) is False
 
 
 def test_invokes_gh_pr_quoted_body_arg_false():
     """'gh issue create --body "see: gh pr create"' — quoted body must NOT match."""
-    assert hook._invokes_gh_pr('gh issue create --body "see: gh pr create"', "create") is False
+    assert bool(hook._gh_pr_targets('gh issue create --body "see: gh pr create"', "create")) is False
 
 
 # deny/allow coverage (characterize already-correct behavior) ---------------
@@ -655,32 +722,32 @@ def test_invokes_gh_pr_command_substitution_detected():
     # gh-PR-create inside it is a REAL invocation and is correctly detected
     # (this is intended behavior, NOT a false positive — and it improves on
     # the legacy regex which missed it).
-    assert hook._invokes_gh_pr("echo $(gh pr create --base main)", "create") is True
+    assert bool(hook._gh_pr_targets("echo $(gh pr create --base main)", "create")) is True
 
 
-# _invokes_gh_pr: BH-001 backslash-newline line-continuation regression --------
+# PR target detection: BH-001 backslash-newline line-continuation regression --------
 # These MUST return True — a backslash+newline is a bash line continuation
 # that joins the lines; shlex(posix) does NOT strip it, so without the
 # normalize step the triple [gh, pr, <sub>] never forms. Regression vs old regex.
 
 def test_invokes_gh_pr_bslash_nl_after_create_true():
     """'gh pr create\\<nl> --base main' — bash joins the lines; must detect create."""
-    assert hook._invokes_gh_pr("gh pr create\\\n --base main", "create") is True
+    assert bool(hook._gh_pr_targets("gh pr create\\\n --base main", "create")) is True
 
 
 def test_invokes_gh_pr_bslash_nl_after_pr_true():
     """'gh pr\\<nl> create --base main' — backslash-newline after pr token."""
-    assert hook._invokes_gh_pr("gh pr\\\n create --base main", "create") is True
+    assert bool(hook._gh_pr_targets("gh pr\\\n create --base main", "create")) is True
 
 
 def test_invokes_gh_pr_bslash_nl_after_gh_true():
     """'gh\\<nl> pr create --base main' — backslash-newline after gh token."""
-    assert hook._invokes_gh_pr("gh\\\n pr create --base main", "create") is True
+    assert bool(hook._gh_pr_targets("gh\\\n pr create --base main", "create")) is True
 
 
 def test_invokes_gh_pr_bslash_nl_merge_true():
     """'gh pr merge\\<nl> 42' — backslash-newline continuation for merge."""
-    assert hook._invokes_gh_pr("gh pr merge\\\n 42", "merge") is True
+    assert bool(hook._gh_pr_targets("gh pr merge\\\n 42", "merge")) is True
 
 
 # Cross-repo cwd integration ------------------------------------------------
