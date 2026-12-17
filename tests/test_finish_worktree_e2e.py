@@ -317,6 +317,7 @@ def test_linked_backmerge_behind_prints_recovery(tmp_path):
     assert PR_URL in result.stdout
     assert str(main_checkout) in result.stdout
     assert "git pull --ff-only origin develop" in result.stdout
+    assert f"git branch -D {SOURCE_BRANCH}" in result.stdout
     assert f"git push origin --delete {SOURCE_BRANCH}" in result.stdout
     assert "pr merge" not in (tmp_path / "gh_args.log").read_text()
     _git(origin, "show-ref", "--verify", f"refs/heads/{SOURCE_BRANCH}")

@@ -837,7 +837,7 @@ print_backmerge_recovery() {
   printf 'Review and commit the version changes, then run:\n'
   printf '  git push origin develop\n'
   printf 'After the bump is published, delete the release branch if authorized:\n'
-  printf '  git branch -d %q\n  git push origin --delete %q\n' "$SOURCE_BRANCH" "$SOURCE_BRANCH"
+  printf '  git branch -D %q\n  git push origin --delete %q\n' "$SOURCE_BRANCH" "$SOURCE_BRANCH"
 }
 
 merge_develop_via_pr() {

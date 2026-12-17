@@ -247,6 +247,7 @@ def test_failed_backmerge_pr_prints_recovery_and_retains_source(tmp_path):
     assert "git pull --ff-only origin develop" in result.stdout
     assert "scripts/bump-version.sh patch" in result.stdout
     assert "git push origin develop" in result.stdout
+    assert f"git branch -D {SOURCE_BRANCH}" in result.stdout
     assert f"git push origin --delete {SOURCE_BRANCH}" in result.stdout
     assert f"pr merge {PR_URL}" in args.read_text()
     _git(origin, "show-ref", "--verify", f"refs/heads/{SOURCE_BRANCH}")
@@ -263,6 +264,7 @@ def test_protected_develop_leaves_a_main_headed_pr_when_behind(tmp_path):
     assert "git switch develop" in result.stdout
     assert "git pull --ff-only origin develop" in result.stdout
     assert "scripts/bump-version.sh patch" in result.stdout
+    assert f"git branch -D {SOURCE_BRANCH}" in result.stdout
     assert f"git push origin --delete {SOURCE_BRANCH}" in result.stdout
     calls = args.read_text().splitlines()
     assert any("pr create" in call and "--base develop" in call
