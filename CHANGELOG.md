@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 
 - Synced harden-repo hooks to v1.5.1 (fleet-sync).
 
+### Fixed
+
+- `check-pr-base` now catches `gh pr create` and `gh pr merge` behind global flags (`--repo`, `-R`) and inside command substitutions in double quotes. (#23)
+
 ## [2.3.2] - 2026-11-26
 
 ### Changed

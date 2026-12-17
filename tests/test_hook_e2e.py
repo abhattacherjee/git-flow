@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 def _payload(cmd: str) -> dict:
     return {"tool_name": "Bash", "tool_input": {"command": cmd}}
@@ -281,9 +283,7 @@ def test_env_prefix_denied(temp_git_repo, gh_stub, run_hook):
 def test_if_then_prefix_denied(temp_git_repo, gh_stub, run_hook):
     """'if true; then gh pr create --base main; fi' must be denied on feature/* head.
 
-    The outer split_command_chain splits on ';', so 'then gh pr create --base main'
-    becomes one segment. The _invokes_gh_pr helper must find the triple ['gh','pr',
-    'create'] as consecutive tokens even though 'then' precedes it.
+    The shell keyword 'then' precedes the invocation in this segment.
     """
     repo = temp_git_repo(branches=["main", "develop", "feature/foo"], head="feature/foo")
     code, out, err = run_hook(
@@ -325,3 +325,192 @@ def test_create_bslash_newline_continuation_blocked(temp_git_repo, gh_stub, run_
     code, out, err = run_hook(_payload(cmd), repo)
     assert code == 0
     _assert_deny(out, "BLOCKED")
+
+
+@pytest.fixture
+def feature_repo(temp_git_repo):
+    return temp_git_repo(branches=["main", "develop", "feature/x"], head="feature/x")
+
+
+def test_create_base_from_quoted_substitution_warns_and_allows(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base "$(git rev-parse --abbrev-ref HEAD)" --title t'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+    assert "shell expansion" in err
+
+
+def test_create_base_from_bare_substitution_warns_and_allows(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base $(echo develop) --title t'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+    assert "shell expansion" in err
+
+
+def test_create_base_from_backtick_substitution_warns_and_allows(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base `echo develop` --title t'
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+    assert "shell expansion" in err
+
+
+def test_create_title_substitution_wrong_base_still_denied(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base main --title "$(git log -1 --format=%s)"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "main", "develop")
+
+
+def test_create_global_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    cmd = "gh --repo owner/repo pr create --base main --title t"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "main", "develop")
+
+
+def test_create_global_short_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    cmd = "gh -R owner/repo pr create --base main --title t"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "main", "develop")
+
+
+def test_create_global_repo_equals_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    cmd = "gh --repo=owner/repo pr create --base main --title t"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "main", "develop")
+
+
+def test_create_in_double_quoted_dollar_substitution_denied(feature_repo, gh_stub, run_hook):
+    cmd = 'echo "PR: $(gh pr create --base main --title t)"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "main", "develop")
+
+
+def test_create_in_double_quoted_backtick_substitution_denied(feature_repo, gh_stub, run_hook):
+    cmd = 'echo "PR: `gh pr create --base main --title t`"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "main", "develop")
+
+
+def test_merge_global_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = "gh -R owner/repo pr merge 42 --squash"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_merge_global_long_repo_flag_before_pr_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = "gh --repo owner/repo pr merge 42"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_merge_in_double_quoted_substitution_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = 'echo "$(gh pr merge 42 --squash)"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_merge_after_allowed_create_in_pipe_denied(feature_repo, gh_stub, run_hook):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    cmd = "gh pr create --base develop | gh pr merge 42"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+
+
+def test_commit_message_with_base_main_mention_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'git commit -m "gh pr create --base main"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+
+
+def test_body_mentions_wrong_base_create_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'gh pr create --base develop --title t --body "never run gh pr create --base main"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+
+
+def test_single_quoted_substitution_allowed(feature_repo, gh_stub, run_hook):
+    cmd = "echo '$(gh pr create --base main)'"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+
+
+def test_escaped_backtick_in_double_quotes_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'git commit -m "use \\`gh pr create --base main\\`"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+
+
+def test_create_correct_base_in_double_quoted_substitution_allowed(feature_repo, gh_stub, run_hook):
+    cmd = 'echo "PR: $(gh pr create --base develop --title t)"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo $(gh pr create --base develop)",
+    "echo $(gh pr create --base develop --title t)",
+])
+def test_create_correct_base_in_bare_substitution_allowed(cmd, feature_repo, gh_stub, run_hook):
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+
+
+@pytest.mark.parametrize("cmd", [
+    'echo "$(gh pr create --base develop',
+    'echo "`gh pr create --base develop',
+])
+def test_unclosed_substitution_does_not_crash(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert out == ""
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh -R owner/repo pr merge 42",
+    "gh pr merge 42 -R owner/repo",
+    "gh pr merge 42 --repo=owner/repo",
+    "gh pr merge 42 --repo owner/repo",
+])
+def test_merge_views_pr_in_selected_repo(cmd, feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    code, out, _ = run_hook(_payload(cmd), feature_repo, {"MOCK_GH_ARGS_FILE": str(log)})
+    assert code == 0
+    _assert_deny(out, "PR #42")
+    assert log.read_text().splitlines() == [
+        "pr view 42 --json baseRefName,headRefName --repo owner/repo",
+    ]
+
+
+def test_merge_resolves_branch_in_selected_repo(feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    env = {"MOCK_GH_ARGS_FILE": str(log), "MOCK_GH_STDOUT_PR_LIST": '[{"number":42}]'}
+    code, out, _ = run_hook(_payload("gh --repo=owner/repo pr merge"), feature_repo, env)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+    assert log.read_text().splitlines() == [
+        "pr list --head feature/x --json number --repo owner/repo",
+        "pr view 42 --json baseRefName,headRefName --repo owner/repo",
+    ]

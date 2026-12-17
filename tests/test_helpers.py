@@ -506,6 +506,65 @@ def test_extract_cwd_with_quoted_path(tmp_path, monkeypatch):
     assert hook.extract_cwd(f'cd "{tmp_path}" && gh pr create') == str(tmp_path)
 
 
+# PR target extraction -------------------------------------------------------
+
+def test_merge_target_preserves_global_repo():
+    assert hook._gh_pr_targets("gh -R o/r pr merge 42 --squash", "merge") == [
+        "gh pr merge 42 --squash --repo o/r"
+    ]
+
+
+def test_create_target_excludes_substitution_delimiters():
+    assert hook._gh_pr_targets("echo $(gh pr create --base develop)", "create") == [
+        "gh pr create --base develop"
+    ]
+
+
+def test_view_with_global_repo_has_no_create_target():
+    assert hook._gh_pr_targets("gh --repo o/r pr view 1", "create") == []
+
+
+def test_nested_and_chained_substitutions_preserve_argument_boundaries():
+    cmd = '''echo "$(echo "$(gh pr create --title ')' --base develop)"; gh pr create --base main)"'''
+    assert hook._gh_pr_targets(cmd, "create") == [
+        "gh pr create --title ')' --base develop",
+        "gh pr create --base main",
+    ]
+
+
+def test_quoted_chain_separator_does_not_expose_literal_substitution():
+    with _patch_branch_state(branch="feature/x"):
+        assert hook.dispatch("echo 'text; $(gh pr create --base main)'").allow
+
+
+def test_completed_substitution_survives_outer_shlex_error():
+    cmd = 'echo "$(gh -R o/r pr merge 42)" "'
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 42 --repo o/r"]
+
+
+def test_unbalanced_outer_target_preserves_raw_legacy_match():
+    cmd = 'gh pr merge 42 --body "$(gh pr merge 7)'
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 7", cmd]
+
+
+def test_escaped_dollar_in_double_quotes_is_literal():
+    assert hook._gh_pr_targets(r'echo "\$(gh pr create --base main)"', "create") == []
+
+
+def test_bare_escaped_dollar_is_literal():
+    assert hook._gh_pr_targets(r"echo \$(gh pr create --base main)", "create") == []
+
+
+def test_only_substitutions_run_in_expanding_heredoc():
+    cmd = "cat <<EOF\nmention gh pr merge 1; here's $(gh pr merge 2) and `gh pr merge 3`\nEOF"
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 2", "gh pr merge 3"]
+
+
+def test_quoted_heredoc_does_not_expand_substitutions():
+    cmd = "cat <<'EOF'\n$(gh pr merge 1)\nEOF\ngh pr merge 2"
+    assert hook._gh_pr_targets(cmd, "merge") == ["gh pr merge 2"]
+
+
 # _invokes_gh_pr helper (issue #18: quote-aware command boundary detection) -----
 
 def test_invokes_gh_pr_plain_create_true():
