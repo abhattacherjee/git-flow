@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- `check-pr-base` now checks `gh pr create` and `gh pr merge` with global flags before or after `pr`, including in command substitutions and heredocs fed to a shell. For `gh pr merge`, it passes `--repo` or `-R` on to the PR lookup. An unterminated heredoc no longer hides later commands, and a quoted semicolon no longer splits a command. The hook now allows `echo $(gh pr create --base develop)` on feature branches. (#23)
+- `check-pr-base` now checks `gh pr create` and `gh pr merge` with global flags before or after `pr`, including in command substitutions. It checks every heredoc body as commands, except inside a double-quoted `$(...)`, where it checks only substitutions in bodies with unquoted delimiters. A missing heredoc terminator still leaves later commands visible. An unquoted newline now separates commands, and a quoted semicolon stays in its argument. For `gh pr merge`, the hook passes `--repo` or `-R` to the PR lookup. It allows `echo $(gh pr create --base develop)` on feature branches. (#23)
 
 ## [2.3.2] - 2026-11-26
 

@@ -112,54 +112,47 @@ _HEREDOC_RE = re.compile(
     r"""<<(-?)[ \t]*('[^'\n]*'|"[^"\n]*"|\\?[^\s;&|()<>\\"']+)(?=[\s;&|()<>]|$)"""
 )
 _REDIRECT_RE = re.compile(r"&>>?|>>|>&|<&|<>|>\||[<>]")
-_SHELL_RUNNERS = {"sh", "bash", "zsh", "dash", "ksh"}
+_MAX_SCAN_DEPTH = 32
+_DEEP_PR_RE = re.compile(r"\bgh\b[\s\S]*\bpr\b[\s\S]*\b(create|merge)\b")
 
 
-def _is_shell_runner(word: str) -> bool:
-    try:
-        argv = shlex.split(word)
-    except ValueError:
-        return False
-    return len(argv) == 1 and os.path.basename(argv[0]) in _SHELL_RUNNERS
+class _ScanTooDeep(Exception):
+    """The command exceeds the heredoc and substitution nesting limit."""
 
 
 def _heredoc_spans(
-    text: str, start: int, heredocs: list[tuple[str, str, int]], shell_pipelines: set[int]
+    text: str, start: int, heredocs: list[tuple[str, str]], in_quoted_substitution: bool,
 ) -> Iterator[tuple[str, int, int]]:
-    """Expose script bodies, or just expansions in unquoted data heredocs."""
-    for dash, word, pipeline in heredocs:
+    """Locate each body and terminator, preserving the delimiter's quoting."""
+    for dash, word in heredocs:
         delimiter = word[1:-1] if word[0] in "'\"" else word.lstrip("\\")
         indent = r"\t*" if dash else ""
         terminator = re.compile("^" + indent + re.escape(delimiter) + "$", re.M)
         end = terminator.search(text, start + 1)
-        literal_start = start
-        if end is None or pipeline in shell_pipelines:
-            body_end = end.start() if end else len(text)
-            yield "expanding_script" if word == delimiter else "script", start, body_end
-            if end is None:
-                return
-            literal_start = body_end
-        elif word == delimiter:
-            body = text[start:end.start()]
-            for kind, left, right in _shell_spans(body, heredoc_body=True):
-                yield "data", literal_start, start + left
-                yield kind, start + left, start + right
-                literal_start = start + right
+        kind = "data" if end and in_quoted_substitution else "script"
+        if word == delimiter:
+            kind = "expanding_" + kind
+        body_end = end.start() if end else len(text)
+        yield kind, start, body_end
+        if end is None:
+            return
         start = end.end()
-        yield "data", literal_start, start
+        yield "data", body_end, start
 
 
-def _shell_spans(text: str, *, heredoc_body: bool = False) -> Iterator[tuple[str, int, int]]:
+def _shell_spans(
+    text: str, *, heredoc_body: bool = False, in_quoted_substitution: bool = False,
+    depth: int = 0,
+) -> Iterator[tuple[str, int, int]]:
     """Locate control operators, redirections, scripts, substitutions and shell data."""
     quote = ""
     # Each $(...) has its own quote context. Bare parentheses in its body
     # (e.g. a subshell) must balance before the substitution can close.
     parens = []
     heredocs = []
-    pipeline = word_start = 0
-    shell_pipelines = set()
-    has_heredoc = "<<" in text
-    redirect_target = False
+    if depth > _MAX_SCAN_DEPTH:
+        raise _ScanTooDeep
+    word_start = 0
     i = 0
     while i < len(text):
         ch = text[i]
@@ -167,13 +160,8 @@ def _shell_spans(text: str, *, heredoc_body: bool = False) -> Iterator[tuple[str
         # it still opens a fresh shell context with normal quoting rules.
         in_prose = heredoc_body and not parens
         if not (quote or parens or heredoc_body) and (ch.isspace() or ch in "();|&<>"):
-            # A runner anywhere in the owning pipeline can read its heredoc,
-            # including a runner after the opener. Delimiters are skipped below.
+            # A numeric word adjacent to a redirect is its file descriptor.
             word = text[word_start:i]
-            if word:
-                if has_heredoc and not redirect_target and _is_shell_runner(word):
-                    shell_pipelines.add(pipeline)
-                redirect_target = False
             fd_start = word_start if word.isascii() and word.isdigit() else i
             word_start = i + 1
         if not quote and not in_prose and text.startswith("\\$(", i):
@@ -211,7 +199,9 @@ def _shell_spans(text: str, *, heredoc_body: bool = False) -> Iterator[tuple[str
             elif ch == ")" and parens:
                 start, quote, heredocs = parens.pop()
                 if not parens:
-                    kind = "substitution" if text[start] == "$" else "data"
+                    kind = "data"
+                    if text[start] == "$":
+                        kind = "quoted_substitution" if quote == '"' else "substitution"
                     yield kind, start, i + 1
             elif ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";&|()"):
                 end = text.find("\n", i)
@@ -235,38 +225,39 @@ def _shell_spans(text: str, *, heredoc_body: bool = False) -> Iterator[tuple[str
                         yield "operator", i, i + 2
                         word_start = match.end()
                     dash, delimiter = match.groups()
-                    heredocs.append((dash, delimiter, pipeline))
+                    heredocs.append((dash, delimiter))
+                    if depth + len(heredocs) > _MAX_SCAN_DEPTH:
+                        raise _ScanTooDeep
                     i = match.end()
                     continue
             elif ch == "\n" and heredocs:
-                for kind, start, i in _heredoc_spans(text, i, heredocs, shell_pipelines):
+                for kind, start, i in _heredoc_spans(text, i, heredocs, in_quoted_substitution):
                     if not parens:
                         yield kind, start, i
                 heredocs.clear()
                 if not parens:
-                    pipeline = word_start = i
+                    word_start = i
                 continue
             elif not parens and (ch in ";\n" or text.startswith(("&&", "||"), i)):
                 end = i + (1 if ch in ";\n" else 2)
                 # A pending heredoc belongs to this line even across a ';'.
                 yield "operator" if heredocs else "chain", i, end
-                pipeline = word_start = end
+                word_start = end
                 i = end
                 continue
             elif not parens and ch in "<>&" and (redirect := _REDIRECT_RE.match(text, i)):
                 yield "redirect", fd_start if ch != "&" else i, redirect.end()
-                redirect_target = True
                 word_start = i = redirect.end()
                 continue
             elif not parens and ch in "()|&":
                 yield "operator", i, i + 1
-                if ch != "|":
-                    pipeline = i + 1
         i += 1
 
     # A missing ')' still leaves a substitution body to validate.
     if parens and text[parens[0][0]] == "$":
-        yield "open_substitution", parens[0][0], len(text)
+        start, outer_quote, _ = parens[0]
+        kind = "open_quoted_substitution" if outer_quote == '"' else "open_substitution"
+        yield kind, start, len(text)
 
 
 def split_command_chain(cmd: str) -> list[str]:
@@ -569,9 +560,14 @@ def _targets_in_words(tokens: list[str], subcommand: str) -> Iterator[str]:
             yield shlex.join(["gh", "pr", subcommand, *args])
 
 
-def _script_targets(script: str, subcommand: str) -> Iterator[str]:
+def _script_targets(
+    script: str, subcommand: str, *, depth: int, in_quoted_substitution: bool = False,
+) -> Iterator[str]:
+    """Collect targets from each command in a substitution or heredoc body."""
     for part in split_command_chain(script):
-        yield from _gh_pr_targets(part, subcommand)
+        yield from _gh_pr_targets(
+            part, subcommand, depth=depth, in_quoted_substitution=in_quoted_substitution,
+        )
 
 
 def _command_words(chunks: list[str]) -> Iterator[str]:
@@ -585,8 +581,11 @@ def _command_words(chunks: list[str]) -> Iterator[str]:
         yield from lex
 
 
-def _gh_pr_targets(segment: str, subcommand: str, *, expand_heredoc: bool = False) -> list[str]:
-    """Collect PR commands, expanding an unquoted script heredoc before reading its argv."""
+def _gh_pr_targets(
+    segment: str, subcommand: str, *, depth: int = 0, in_quoted_substitution: bool = False,
+    expanding_body: Optional[str] = None,
+) -> list[str]:
+    """Collect PR commands, including those in substitutions and heredoc bodies."""
     # Bash removes line continuations before tokenizing. shlex does not.
     source = segment.replace("\\\r\n", "").replace("\\\n", "")
     targets = []
@@ -594,7 +593,10 @@ def _gh_pr_targets(segment: str, subcommand: str, *, expand_heredoc: bool = Fals
     chunks = []
     words = []
     start = 0
-    for kind, left, right in _shell_spans(source, heredoc_body=expand_heredoc):
+    for kind, left, right in _shell_spans(
+        source, heredoc_body=expanding_body is not None,
+        in_quoted_substitution=in_quoted_substitution, depth=depth,
+    ):
         words.append(source[start:left])
         if kind in ("chain", "operator", "redirect"):
             chunks.append("".join(words))
@@ -602,27 +604,32 @@ def _gh_pr_targets(segment: str, subcommand: str, *, expand_heredoc: bool = Fals
             if kind != "redirect":
                 commands.append(chunks)
                 chunks = []
-        elif kind in ("substitution", "open_substitution"):
+        elif kind.endswith("substitution"):
             body = source[left:right]
             body = body[2:] if body.startswith("$(") else body[1:]
-            if kind == "substitution":
+            if not kind.startswith("open_"):
                 body = body[:-1]
-            targets.extend(_script_targets(body, subcommand))
+            targets.extend(_script_targets(
+                body, subcommand, depth=depth + 1,
+                in_quoted_substitution=kind in ("quoted_substitution", "open_quoted_substitution"),
+            ))
             words.append(_CMDSUB_PLACEHOLDER)
-        elif kind == "expanding_script":
-            targets.extend(_gh_pr_targets(source[left:right], subcommand, expand_heredoc=True))
+        elif kind in ("expanding_script", "expanding_data"):
+            targets.extend(_gh_pr_targets(
+                source[left:right], subcommand, depth=depth + 1, expanding_body=kind,
+            ))
             words.append(" ")
         elif kind == "script":
-            targets.extend(_script_targets(source[left:right], subcommand))
+            targets.extend(_script_targets(source[left:right], subcommand, depth=depth + 1))
             words.append(" ")
         else:
             words.append(" ")
         start = right
     words.append(source[start:])
-    if expand_heredoc:
-        # The opening shell expands substitutions even in the script's quotes.
-        # The receiving shell executes the resulting body.
-        targets.extend(_script_targets("".join(words), subcommand))
+    if expanding_body:
+        # Check expansions first, then read the expanded body if it is a script.
+        if expanding_body == "expanding_script":
+            targets.extend(_script_targets("".join(words), subcommand, depth=depth))
         return targets
     chunks.append("".join(words))
     commands.append(chunks)
@@ -640,23 +647,22 @@ def _gh_pr_targets(segment: str, subcommand: str, *, expand_heredoc: bool = Fals
     return targets
 
 
-def _invokes_gh_pr(segment: str, subcommand: str) -> bool:
-    """Detect a PR subcommand, including behind global flags or in shell substitutions."""
-    return bool(_gh_pr_targets(segment, subcommand))
-
-
 def dispatch(cmd: str) -> Decision:
     """Validate every gh pr create/merge segment in a command chain."""
     cwd = extract_cwd(cmd)
-    for segment in split_command_chain(cmd):
-        for target in _gh_pr_targets(segment, "create"):
-            d = check_create(target, cwd=cwd)
-            if not d.allow:
-                return d
-        for target in _gh_pr_targets(segment, "merge"):
-            d = check_merge(target, cwd=cwd)
-            if not d.allow:
-                return d
+    try:
+        for segment in split_command_chain(cmd):
+            for target in _gh_pr_targets(segment, "create"):
+                d = check_create(target, cwd=cwd)
+                if not d.allow:
+                    return d
+            for target in _gh_pr_targets(segment, "merge"):
+                d = check_merge(target, cwd=cwd)
+                if not d.allow:
+                    return d
+    except _ScanTooDeep:
+        if _DEEP_PR_RE.search(cmd):
+            return Decision(allow=False, reason="Command is nested too deeply to check. Simplify it and retry.")
     return Decision(allow=True)
 
 

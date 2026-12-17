@@ -528,13 +528,49 @@ def test_shell_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
 
 
 @pytest.mark.parametrize("cmd", [
+    "cat <<EOF |& bash\ngh pr create --base main\nEOF",
+    "cat <<EOF | (bash)\ngh pr create --base main\nEOF",
+    ". /dev/stdin <<EOF\ngh pr create --base main\nEOF",
+    "fish <<EOF\ngh pr create --base main\nEOF",
+    "bash <<EOF\necho \\$(date)\ngh pr create --base main\nEOF",
+    "cat > x.sh <<EOF\ngh pr create --base main\nEOF\nbash x.sh",
+    "{ bash; } <<EOF\ngh pr create --base main\nEOF",
+    "bash < <(cat <<EOF\ngh pr create --base main\nEOF\n)",
+    "bash <<-EOF\n\tgh pr create --base main\n\tEOF",
+    "zsh <<EOF\ngh pr create --base main\nEOF",
+    "bash -s <<EOF\ngh pr create --base main\nEOF",
+    "env bash <<EOF\ngh pr create --base main\nEOF",
+    "cat <<EOF | bash -\ngh pr create --base main\nEOF",
+], ids=[
+    "pipe-stderr", "pipe-subshell", "source-stdin", "fish", "escaped-dollar",
+    "write-script", "command-group", "process-substitution", "strip-tabs",
+    "zsh", "bash-s", "env-bash", "pipe-bash-stdin",
+])
+def test_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
     "cat <<'EOF' > notes.md\ngh pr create --base main\nEOF",
-    "gh pr create --base develop --body \"$(cat <<'EOF'\nnever run gh pr create --base main\nEOF\n)\"",
     "bash --version; cat <<'EOF'\ngh pr create --base main\nEOF",
     "cat <<'EOF'; bash --version\ngh pr create --base main\nEOF",
     "cat <<'EOF' #/bin/bash\ngh pr create --base main\nEOF",
     "cat <<'EOF' > bash\ngh pr create --base main\nEOF",
-], ids=["file", "pr-body", "preceding-shell", "following-shell", "comment", "file-named-bash"])
+], ids=["file", "preceding-shell", "following-shell", "comment", "file-named-bash"])
+def test_top_level_heredoc_mention_denied_like_develop(cmd, feature_repo, gh_stub, run_hook):
+    """Denying mentions in top-level heredocs matches origin/develop and is tracked in git-flow#29."""
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr create --base develop --body \"$(cat <<'EOF'\nnever run gh pr create --base main\nEOF\n)\"",
+], ids=["pr-body"])
 def test_literal_heredoc_allowed(cmd, feature_repo, gh_stub, run_hook):
     code, out, err = run_hook(_payload(cmd), feature_repo)
     _assert_allow(code, out, err)
@@ -548,6 +584,22 @@ def test_unterminated_heredoc_wrong_base_denied(cmd, feature_repo, gh_stub, run_
     code, out, _ = run_hook(_payload(cmd), feature_repo)
     assert code == 0
     _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat" + " <<EOF" * 330 + "\ngh pr create --base main",
+    "echo $(" * 330 + "gh pr merge 42" + ")" * 330,
+], ids=["stacked-unterminated-heredocs", "nested-substitutions"])
+def test_deep_pr_command_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "nested too deeply to check", "Simplify")
+
+
+def test_deep_command_without_pr_allowed(feature_repo, gh_stub, run_hook):
+    cmd = "cat" + " <<EOF" * 330 + "\necho done"
+    _assert_allow(*run_hook(_payload(cmd), feature_repo))
 
 
 def test_create_repo_flag_after_pr_denied(feature_repo, gh_stub, run_hook):
