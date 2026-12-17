@@ -111,41 +111,71 @@ _BACKTICK_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
 _HEREDOC_RE = re.compile(
     r"""<<(-?)[ \t]*('[^'\n]*'|"[^"\n]*"|\\?[^\s;&|()<>\\"']+)(?=[\s;&|()<>]|$)"""
 )
+_REDIRECT_RE = re.compile(r"&>>?|>>|>&|<&|<>|>\||[<>]")
+_SHELL_RUNNERS = {"sh", "bash", "zsh", "dash", "ksh"}
+
+
+def _is_shell_runner(word: str) -> bool:
+    try:
+        argv = shlex.split(word)
+    except ValueError:
+        return False
+    return len(argv) == 1 and os.path.basename(argv[0]) in _SHELL_RUNNERS
 
 
 def _heredoc_spans(
-    text: str, start: int, heredocs: list[tuple[str, str]]
+    text: str, start: int, heredocs: list[tuple[str, str, int]], shell_pipelines: set[int]
 ) -> Iterator[tuple[str, int, int]]:
-    """Skip heredoc data, exposing expansions only for unquoted delimiters."""
-    for dash, word in heredocs:
+    """Expose script bodies, or just expansions in unquoted data heredocs."""
+    for dash, word, pipeline in heredocs:
         delimiter = word[1:-1] if word[0] in "'\"" else word.lstrip("\\")
         indent = r"\t*" if dash else ""
         terminator = re.compile("^" + indent + re.escape(delimiter) + "$", re.M)
         end = terminator.search(text, start + 1)
         literal_start = start
-        if word == delimiter:
-            body = text[start:end.start()] if end else text[start:]
+        if end is None or pipeline in shell_pipelines:
+            body_end = end.start() if end else len(text)
+            yield "expanding_script" if word == delimiter else "script", start, body_end
+            if end is None:
+                return
+            literal_start = body_end
+        elif word == delimiter:
+            body = text[start:end.start()]
             for kind, left, right in _shell_spans(body, heredoc_body=True):
                 yield "data", literal_start, start + left
                 yield kind, start + left, start + right
                 literal_start = start + right
-        start = end.end() if end else len(text)
+        start = end.end()
         yield "data", literal_start, start
 
 
 def _shell_spans(text: str, *, heredoc_body: bool = False) -> Iterator[tuple[str, int, int]]:
-    """Locate operators, executable substitutions and literal data before unquoting."""
+    """Locate control operators, redirections, scripts, substitutions and shell data."""
     quote = ""
     # Each $(...) has its own quote context. Bare parentheses in its body
     # (e.g. a subshell) must balance before the substitution can close.
     parens = []
     heredocs = []
+    pipeline = word_start = 0
+    shell_pipelines = set()
+    has_heredoc = "<<" in text
+    redirect_target = False
     i = 0
     while i < len(text):
         ch = text[i]
         # Quotes in an expanding heredoc are prose. A substitution within
         # it still opens a fresh shell context with normal quoting rules.
         in_prose = heredoc_body and not parens
+        if not (quote or parens or heredoc_body) and (ch.isspace() or ch in "();|&<>"):
+            # A runner anywhere in the owning pipeline can read its heredoc,
+            # including a runner after the opener. Delimiters are skipped below.
+            word = text[word_start:i]
+            if word:
+                if has_heredoc and not redirect_target and _is_shell_runner(word):
+                    shell_pipelines.add(pipeline)
+                redirect_target = False
+            fd_start = word_start if word.isascii() and word.isdigit() else i
+            word_start = i + 1
         if not quote and not in_prose and text.startswith("\\$(", i):
             # The escaped dollar does not open a command substitution. Keep
             # its apparent body out of the search for command words as well.
@@ -189,11 +219,13 @@ def _shell_spans(text: str, *, heredoc_body: bool = False) -> Iterator[tuple[str
                     end = len(text)
                 if not parens:
                     yield "data", i, end
+                    word_start = end
                 i = end
                 continue
             elif text.startswith("<<<", i):  # here-string
                 if not parens:
                     yield "operator", i, i + 3
+                    word_start = i + 3
                 i += 3
                 continue
             elif text.startswith("<<", i):
@@ -201,25 +233,40 @@ def _shell_spans(text: str, *, heredoc_body: bool = False) -> Iterator[tuple[str
                 if match:
                     if not parens:
                         yield "operator", i, i + 2
+                        word_start = match.end()
                     dash, delimiter = match.groups()
-                    heredocs.append((dash, delimiter))
+                    heredocs.append((dash, delimiter, pipeline))
                     i = match.end()
                     continue
             elif ch == "\n" and heredocs:
-                for kind, start, i in _heredoc_spans(text, i, heredocs):
+                for kind, start, i in _heredoc_spans(text, i, heredocs, shell_pipelines):
                     if not parens:
                         yield kind, start, i
                 heredocs.clear()
+                if not parens:
+                    pipeline = word_start = i
                 continue
             elif not parens and (ch in ";\n" or text.startswith(("&&", "||"), i)):
                 end = i + (1 if ch in ";\n" else 2)
                 # A pending heredoc belongs to this line even across a ';'.
                 yield "operator" if heredocs else "chain", i, end
+                pipeline = word_start = end
                 i = end
                 continue
-            elif not parens and ch in "()<>|&":
+            elif not parens and ch in "<>&" and (redirect := _REDIRECT_RE.match(text, i)):
+                yield "redirect", fd_start if ch != "&" else i, redirect.end()
+                redirect_target = True
+                word_start = i = redirect.end()
+                continue
+            elif not parens and ch in "()|&":
                 yield "operator", i, i + 1
+                if ch != "|":
+                    pipeline = i + 1
         i += 1
+
+    # A missing ')' still leaves a substitution body to validate.
+    if parens and text[parens[0][0]] == "$":
+        yield "open_substitution", parens[0][0], len(text)
 
 
 def split_command_chain(cmd: str) -> list[str]:
@@ -436,7 +483,7 @@ def check_create(cmd: str, cwd: Optional[str] = None) -> Decision:
     return Decision(allow=True)
 
 
-_REPO_FLAG_RE = re.compile(r"-R|--repo(?:=(.*))?", re.DOTALL)
+_REPO_FLAG_RE = re.compile(r"-R|--repo|(?:-R=?|--repo=)(.*)", re.DOTALL)
 
 
 def _merge_repo(cmd: str) -> Optional[str]:
@@ -490,70 +537,100 @@ def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
     return Decision(allow=True)
 
 
-# Preserve legacy detection on shlex parse failures.
 _CMDSUB_PLACEHOLDER = "$__cmdsub__"
+# Preserve legacy detection on shlex parse failures.
 _GH_PR_CREATE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+create\b")
 _GH_PR_MERGE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+merge\b")
 
 
 def _targets_in_words(tokens: list[str], subcommand: str) -> Iterator[str]:
-    """Match gh and its global options within one operator-delimited run of words."""
+    """Match gh with global options before or after pr in one command's argv."""
     for k, token in enumerate(tokens):
         if token != "gh":
             continue
         j = k + 1
         repo = None
-        while j < len(tokens) and tokens[j].startswith("-"):
-            match = _REPO_FLAG_RE.fullmatch(tokens[j])
-            j += 1
-            if not match:
-                continue
-            if match[1] is not None:
-                repo = match[1]
-            elif j < len(tokens):
-                repo = tokens[j]
+        for expected in ("pr", subcommand):
+            while j < len(tokens) and tokens[j].startswith("-"):
+                match = _REPO_FLAG_RE.fullmatch(tokens[j])
                 j += 1
-        if tokens[j:j + 2] != ["pr", subcommand]:
-            continue
-        args = tokens[j + 2:]
-        if repo is not None:
-            args.extend(["--repo", repo])
-        yield shlex.join(["gh", "pr", subcommand, *args])
+                if match:
+                    repo = match[1]
+                    if repo is None and j < len(tokens):
+                        repo = tokens[j]
+                        j += 1
+            if j == len(tokens) or tokens[j] != expected:
+                break
+            j += 1
+        else:
+            args = tokens[j:]
+            if repo is not None:
+                args.extend(["--repo", repo])
+            yield shlex.join(["gh", "pr", subcommand, *args])
 
 
-def _gh_pr_targets(segment: str, subcommand: str) -> list[str]:
-    """Collect normalized PR commands from substitutions, then from the outer shell."""
+def _script_targets(script: str, subcommand: str) -> Iterator[str]:
+    for part in split_command_chain(script):
+        yield from _gh_pr_targets(part, subcommand)
+
+
+def _command_words(chunks: list[str]) -> Iterator[str]:
+    """Read a command split at redirects, omitting each redirect's target word."""
+    for i, chunk in enumerate(chunks):
+        lex = shlex.shlex(chunk, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""  # _shell_spans already removed shell comments.
+        if i:
+            next(lex, None)
+        yield from lex
+
+
+def _gh_pr_targets(segment: str, subcommand: str, *, expand_heredoc: bool = False) -> list[str]:
+    """Collect PR commands, expanding an unquoted script heredoc before reading its argv."""
     # Bash removes line continuations before tokenizing. shlex does not.
     source = segment.replace("\\\r\n", "").replace("\\\n", "")
     targets = []
     commands = []
+    chunks = []
     words = []
     start = 0
-    for kind, left, right in _shell_spans(source):
+    for kind, left, right in _shell_spans(source, heredoc_body=expand_heredoc):
         words.append(source[start:left])
-        if kind in ("chain", "operator"):
-            # shlex removes quotes, so identify operators before a quoted
-            # argument such as --title ')' becomes indistinguishable from one.
-            commands.append("".join(words))
+        if kind in ("chain", "operator", "redirect"):
+            chunks.append("".join(words))
             words = []
-        elif kind == "substitution":
-            body_start = left + (2 if source[left] == "$" else 1)
-            for part in split_command_chain(source[body_start:right - 1]):
-                targets.extend(_gh_pr_targets(part, subcommand))
+            if kind != "redirect":
+                commands.append(chunks)
+                chunks = []
+        elif kind in ("substitution", "open_substitution"):
+            body = source[left:right]
+            body = body[2:] if body.startswith("$(") else body[1:]
+            if kind == "substitution":
+                body = body[:-1]
+            targets.extend(_script_targets(body, subcommand))
             words.append(_CMDSUB_PLACEHOLDER)
+        elif kind == "expanding_script":
+            targets.extend(_gh_pr_targets(source[left:right], subcommand, expand_heredoc=True))
+            words.append(" ")
+        elif kind == "script":
+            targets.extend(_script_targets(source[left:right], subcommand))
+            words.append(" ")
         else:
             words.append(" ")
         start = right
     words.append(source[start:])
-    commands.append("".join(words))
+    if expand_heredoc:
+        # The opening shell expands substitutions even in the script's quotes.
+        # The receiving shell executes the resulting body.
+        targets.extend(_script_targets("".join(words), subcommand))
+        return targets
+    chunks.append("".join(words))
+    commands.append(chunks)
 
     outer_targets = []
     try:
-        for command in commands:
-            lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-            lex.whitespace_split = True
-            lex.commenters = ""  # _shell_spans already removed shell comments.
-            outer_targets.extend(_targets_in_words(list(lex), subcommand))
+        for chunks in commands:
+            outer_targets.extend(_targets_in_words(list(_command_words(chunks)), subcommand))
     except ValueError:
         legacy_re = _GH_PR_CREATE_RE if subcommand == "create" else _GH_PR_MERGE_RE
         if legacy_re.search(" " + source):
