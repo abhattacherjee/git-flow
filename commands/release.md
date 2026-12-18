@@ -84,7 +84,7 @@ git checkout -b "release/$VERSION"
 # without manual cleanup. Safe because the clean-tree guard above guarantees
 # the only tracked changes present are the ones this block created.
 abort_release() {
-  echo "$1" >&2
+  echo "${@:1:1}" >&2
   git checkout -f develop
   git branch -D "release/$VERSION" \
     || echo "WARNING: could not delete release/$VERSION — delete it manually." >&2

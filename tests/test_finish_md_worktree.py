@@ -12,11 +12,33 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "commands" / "finish.md"
 SCRIPT = ROOT / "scripts" / "git-flow-finish.sh"
+COMMAND_ARGUMENT = re.compile(rb"\$(?:[1-9]|ARGUMENTS\b|\{(?:[1-9]|ARGUMENTS\b))")
+
+
+@pytest.mark.parametrize("command", sorted(TEMPLATE.parent.rglob("*.md")), ids=lambda p: p.name)
+def test_shell_fences_have_no_command_arguments(command):
+    opener = re.compile(rb"^ {0,3}(`{3,}|~{3,})[ \t]*(\S*)")
+    shell_languages = {b"bash", b"sh", b"shell", b"zsh"}
+    fence = None
+    in_shell = False
+    matches = []
+    for number, line in enumerate(command.read_bytes().splitlines(), start=1):
+        if fence is None:
+            opening = opener.match(line)
+            if opening:
+                fence, language = opening.groups()
+                in_shell = language.lower() in shell_languages
+        elif re.fullmatch(rb" {0,3}" + fence + fence[:1] + rb"*[ \t]*", line):
+            fence = None
+        elif in_shell and COMMAND_ARGUMENT.search(line):
+            matches.append(f"{command.relative_to(ROOT)}:{number}: {line.decode().strip()}")
+    assert not matches, "\n".join(matches)
 
 
 @pytest.fixture(scope="module")
 def precheck():
-    template = TEMPLATE.read_bytes()
+    template = TEMPLATE.read_bytes().replace(b"$ARGUMENTS", b"--pr 574")
+    template = re.sub(rb"\$1|\$\{1\}", b"574", template)
     begin = b"<!-- sync-main-checkout:begin -->\n"
     end = b"<!-- sync-main-checkout:end -->"
     assert template.count(begin) == template.count(end) == 1
@@ -29,10 +51,12 @@ def precheck():
 
 
 @pytest.mark.parametrize(
-    "name", [b"main_checkout_path", b"worktree_holding", b"warn_sync", b"sync_main_checkout"]
+    "name", [b"log", b"main_checkout_path", b"worktree_holding", b"warn_sync", b"sync_main_checkout"]
 )
 def test_precheck_function_matches_script(precheck, name):
-    function = re.compile(rb"^" + name + rb"\(\) \{\n.*?^\}\n", re.MULTILINE | re.DOTALL)
+    function = re.compile(
+        rb"^" + name + rb"\(\) \{(?:[^\n]*\}\n|\n.*?^\}\n)", re.MULTILINE | re.DOTALL
+    )
     embedded = function.search(precheck)
     original = function.search(SCRIPT.read_bytes())
     assert embedded is not None

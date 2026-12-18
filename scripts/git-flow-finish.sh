@@ -311,7 +311,7 @@ USAGE
   exit 0
 }
 
-log() { echo "  $1"; }
+log() { echo "  ${@:1:1}"; }
 log_ok() { echo "  ✅ $1"; }
 log_fail() { echo "  ❌ $1"; }
 log_skip() { echo "  ⏭️  $1"; }
@@ -338,7 +338,7 @@ main_checkout_path() {
 # Use wt_path because commands/finish.md runs a copy in the user's shell.
 # In zsh, the special variable path is tied to PATH.
 worktree_holding() {
-  local b="$1" entries line wt_path=""
+  local b="${@:1:1}" entries line wt_path=""
   if ! entries=$(git worktree list --porcelain); then
     return 1
   fi
@@ -377,8 +377,8 @@ enter_target() {
 
 # Keep every warning for the summary. Only a skipped ref update explains a mismatch (#32).
 warn_sync() {
-  local warning="$1"
-  case "${2:-}" in
+  local warning="${@:1:1}"
+  case "${@:2:1}" in
     main) MAIN_SYNC_WARNING="$warning" ;;
     develop) DEVELOP_SYNC_WARNING="$warning" ;;
   esac
@@ -388,7 +388,7 @@ warn_sync() {
 
 # After publication, fast-forward local refs where possible and preserve local work (#32).
 sync_main_checkout() {
-  local b="$1" holder current changes pull q
+  local b="${@:1:1}" holder current changes pull q
   if ! holder=$(worktree_holding "$b"); then
     warn_sync "Could not determine which worktree holds $b. Run: git worktree list --porcelain" "$b"
   elif [[ -z "$holder" ]]; then

@@ -31,6 +31,8 @@ Create a Git Flow feature branch following these steps:
 
 ### 2. Create Feature Branch
 
+In the same Bash call, set `FEATURE_NAME` to the validated feature name before running this block.
+
 ```bash
 # Switch to develop branch
 git checkout develop
@@ -39,10 +41,10 @@ git checkout develop
 git pull origin develop
 
 # Create feature branch with Git Flow naming convention
-git checkout -b feature/$ARGUMENTS
+git checkout -b "feature/$FEATURE_NAME"
 
 # Set up remote tracking
-git push -u origin feature/$ARGUMENTS
+git push -u origin "feature/$FEATURE_NAME"
 ```
 
 ### 3. Provide Status Report
