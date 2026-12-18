@@ -68,6 +68,7 @@ Put this whole block at the start of every later Bash call that uses `$LINKED`,
 <!-- sync-main-checkout:begin -->
 ```bash
 # Keep in sync with scripts/git-flow-finish.sh; tests/test_finish_md_worktree.py checks it.
+# Slice the shell arguments because Claude Code rewrites numbered placeholders in command templates.
 log() { echo "  ${@:1:1}"; }
 SYNC_WARNINGS=()
 MAIN_SYNC_WARNING=""

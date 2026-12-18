@@ -311,6 +311,7 @@ USAGE
   exit 0
 }
 
+# Slice the shell arguments because Claude Code rewrites numbered placeholders in command templates.
 log() { echo "  ${@:1:1}"; }
 log_ok() { echo "  ✅ $1"; }
 log_fail() { echo "  ❌ $1"; }

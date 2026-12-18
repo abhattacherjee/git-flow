@@ -31,7 +31,7 @@ Create a Git Flow feature branch following these steps:
 
 ### 2. Create Feature Branch
 
-In the same Bash call, set `FEATURE_NAME` to the validated feature name before running this block.
+Start the Bash call with `FEATURE_NAME='<validated name>'`. Replace the placeholder with the validated name and keep the quotes.
 
 ```bash
 # Switch to develop branch
