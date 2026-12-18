@@ -68,7 +68,8 @@ Put this whole block at the start of every later Bash call that uses `$LINKED`,
 <!-- sync-main-checkout:begin -->
 ```bash
 # Keep in sync with scripts/git-flow-finish.sh; tests/test_finish_md_worktree.py checks it.
-log() { echo "  $1"; }
+# Slice the shell arguments because Claude Code rewrites numbered placeholders in command templates.
+log() { echo "  ${@:1:1}"; }
 SYNC_WARNINGS=()
 MAIN_SYNC_WARNING=""
 DEVELOP_SYNC_WARNING=""
@@ -82,7 +83,7 @@ main_checkout_path() {
 }
 
 worktree_holding() {
-  local b="$1" entries line wt_path=""
+  local b="${@:1:1}" entries line wt_path=""
   if ! entries=$(git worktree list --porcelain); then
     return 1
   fi
@@ -96,8 +97,8 @@ worktree_holding() {
 }
 
 warn_sync() {
-  local warning="$1"
-  case "${2:-}" in
+  local warning="${@:1:1}"
+  case "${@:2:1}" in
     main) MAIN_SYNC_WARNING="$warning" ;;
     develop) DEVELOP_SYNC_WARNING="$warning" ;;
   esac
@@ -106,7 +107,7 @@ warn_sync() {
 }
 
 sync_main_checkout() {
-  local b="$1" holder current changes pull q
+  local b="${@:1:1}" holder current changes pull q
   if ! holder=$(worktree_holding "$b"); then
     warn_sync "Could not determine which worktree holds $b. Run: git worktree list --porcelain" "$b"
   elif [[ -z "$holder" ]]; then

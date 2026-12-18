@@ -12,11 +12,37 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "commands" / "finish.md"
 SCRIPT = ROOT / "scripts" / "git-flow-finish.sh"
+COMMAND_ARGUMENT = re.compile(rb"\$\{?(?:[0-9]|ARGUMENTS\b)")
+
+
+@pytest.mark.parametrize("command", sorted(TEMPLATE.parent.rglob("*.md")), ids=lambda p: p.name)
+def test_shell_fences_have_no_command_arguments(command):
+    opener = re.compile(rb"^ {0,3}(`{3,}|~{3,})[ \t]*(\S*)")
+    shell_languages = {b"bash", b"sh", b"shell", b"zsh"}
+    fence = None
+    in_shell = False
+    matches = []
+    for number, line in enumerate(command.read_bytes().splitlines(), start=1):
+        if fence is None:
+            opening = opener.match(line)
+            if opening:
+                fence, language = opening.groups()
+                in_shell = language.lower() in shell_languages
+        elif re.fullmatch(rb" {0,3}" + fence + fence[:1] + rb"*[ \t]*", line):
+            fence = None
+        elif in_shell and COMMAND_ARGUMENT.search(line):
+            matches.append(f"{command.relative_to(ROOT)}:{number}: {line.decode().strip()}")
+    assert not matches, "\n".join(matches)
 
 
 @pytest.fixture(scope="module")
 def precheck():
-    template = TEMPLATE.read_bytes()
+    arguments = {b"0": b"--pr", b"1": b"574", b"ARGUMENTS": b"--pr 574"}
+    template = re.sub(
+        rb"\$(?:ARGUMENTS\[([01])\]|([01])|\{([01])\}|(ARGUMENTS)\b)",
+        lambda match: arguments[next(value for value in match.groups() if value is not None)],
+        TEMPLATE.read_bytes(),
+    )
     begin = b"<!-- sync-main-checkout:begin -->\n"
     end = b"<!-- sync-main-checkout:end -->"
     assert template.count(begin) == template.count(end) == 1
@@ -29,10 +55,12 @@ def precheck():
 
 
 @pytest.mark.parametrize(
-    "name", [b"main_checkout_path", b"worktree_holding", b"warn_sync", b"sync_main_checkout"]
+    "name", [b"log", b"main_checkout_path", b"worktree_holding", b"warn_sync", b"sync_main_checkout"]
 )
 def test_precheck_function_matches_script(precheck, name):
-    function = re.compile(rb"^" + name + rb"\(\) \{\n.*?^\}\n", re.MULTILINE | re.DOTALL)
+    function = re.compile(
+        rb"^" + name + rb"\(\) \{(?:[^\n]*\}\n|\n.*?^\}\n)", re.MULTILINE | re.DOTALL
+    )
     embedded = function.search(precheck)
     original = function.search(SCRIPT.read_bytes())
     assert embedded is not None
@@ -42,6 +70,24 @@ def test_precheck_function_matches_script(precheck, name):
 
 def test_precheck_is_valid_bash(precheck):
     subprocess.run(["bash", "-n"], input=precheck, check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+@pytest.mark.parametrize("target", [(), ("develop",)], ids=["no-target", "develop"])
+def test_rendered_warn_sync_with_optional_target(precheck, shell, target):
+    if shell == "zsh" and shutil.which(shell) is None:
+        pytest.skip("zsh is not on PATH")
+    helpers = precheck.split(b"\nMAIN_CHECKOUT=", 1)[0]
+    command = helpers + b'\nwarn_sync "$@"\nprintf "<%s>\\n" "$DEVELOP_SYNC_WARNING"'
+    warning = "fetch failed for worktree"
+    result = subprocess.run(
+        [shell, "-uc", command, "finish", warning, *target],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    expected_warning = warning if target else ""
+    assert result.stdout.splitlines() == [f"  ⚠️ {warning}", f"<{expected_warning}>"]
 
 
 def _quoted(directory):
