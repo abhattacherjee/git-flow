@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 
 - Release and hotfix finishes back-merge the published `main` into `develop`. A protected develop branch uses a merge-commit PR from main. If strict checks report `BEHIND` or the PR merge fails, the finish stops before cleanup and prints the PR link and recovery steps. In the main checkout, unpushed commits on local `develop` stop the finish before it publishes anything. (#62)
 - `check-pr-base` now checks `gh pr create` and `gh pr merge` with global flags before or after `pr`, including in command substitutions. It checks every heredoc body as commands, except inside a double-quoted `$(...)`, where it checks only substitutions in bodies with unquoted delimiters. A missing heredoc terminator still leaves later commands visible. An unquoted newline now separates commands, and a quoted semicolon stays in its argument. For `gh pr merge`, the hook passes `--repo` or `-R` to the PR lookup. It allows `echo $(gh pr create --base develop)` on feature branches. A command nested more than 32 levels deep in heredocs or substitutions is now denied as too deep to check. (#23)
+- `/finish --pr <number>` preserves its shell helpers when Claude Code fills in the command arguments. The same check now covers every command template. (#65)
 
 ## [2.3.2] - 2026-11-26
 
