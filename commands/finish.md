@@ -266,13 +266,15 @@ git tag -a $VERSION -m "Release $VERSION"
 git push origin main --tags
 
 # Merge back to develop
-git checkout develop
-git pull origin develop
-git merge --no-ff release/$VERSION -m "Merge release/$VERSION back into develop
+git fetch origin main develop || exit $?
+git checkout develop || exit $?
+git pull --ff-only origin develop || exit $?
+git merge --no-ff origin/main -m "Merge main into develop after $VERSION
 
-Co-Authored-By: Claude <noreply@anthropic.com>"
-git push origin develop
-git fetch --prune origin   # drop stale remote-tracking refs for deleted branches
+Co-Authored-By: Claude <noreply@anthropic.com>" || exit $?
+git push origin develop || exit $?
+git fetch --prune origin || exit $?
+git merge-base --is-ancestor origin/main origin/develop || exit $?
 
 # Cleanup (unless --no-delete)
 git branch -d release/$VERSION
@@ -297,13 +299,14 @@ git tag -a "$VERSION" -m "Release $VERSION" || exit $?
 git push origin HEAD:main --tags || exit $?
 
 # Merge back to develop
-git fetch origin develop || exit $?
+git fetch origin main develop || exit $?
 git checkout --detach origin/develop || exit $?
-git merge --no-ff "$CURRENT_BRANCH" -m "Merge $CURRENT_BRANCH back into develop
+git merge --no-ff origin/main -m "Merge main into develop after $VERSION
 
 Co-Authored-By: Claude <noreply@anthropic.com>" || exit $?
 git push origin HEAD:develop || exit $?
-git fetch --prune origin
+git fetch --prune origin || exit $?
+git merge-base --is-ancestor origin/main origin/develop || exit $?
 
 # Cleanup (unless --no-delete)
 git branch -d "$CURRENT_BRANCH" ||
@@ -311,6 +314,14 @@ git branch -d "$CURRENT_BRANCH" ||
 git push origin --delete "$CURRENT_BRANCH" ||
   printf 'Could not delete remote branch %s\n' "$CURRENT_BRANCH" >&2
 ```
+
+If branch protection rejects the back-merge push:
+
+1. Reuse an open same-repository PR from `main` to `develop` or open one with `gh pr create --head main --base develop`.
+2. Run `gh pr view <PR> --json baseRefName,headRefName,headRefOid,mergeStateStatus`. Verify the base is `develop`, the head is `main`, and the head SHA matches the fetched `origin/main`. If GitHub reports `BEHIND`, stop with the PR URL. The version bump and cleanup wait.
+3. When GitHub allows the merge, run `gh pr merge <PR> --merge --match-head-commit <verified SHA> --delete-branch=false`.
+4. In the checkout for `develop`, run `git pull --ff-only origin develop`. If it fails because the rejected push left a local merge commit, give the maintainer the local `develop` and published `origin/develop` SHAs to reconcile.
+5. Run `git fetch origin main develop` and `git merge-base --is-ancestor origin/main origin/develop`. Once ancestry is verified, finish the version bump and approved branch cleanup.
 
 In linked mode, continue on detached `HEAD` through step 4b, which syncs both refs after the final push.
 

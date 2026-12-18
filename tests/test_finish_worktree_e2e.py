@@ -100,7 +100,7 @@ def _setup(root: Path, main_state: str = "clean", block_main: bool = False,
     return origin, repo, wt
 
 
-def _run(wt: Path, root: Path, branch_type: str = "release"):
+def _run(wt: Path, root: Path, branch_type: str = "release", extra_env=None):
     env = os.environ.copy()
     env["PATH"] = f"{REPO_ROOT}/tests/fixtures/bin:{env['PATH']}"
     env["MOCK_GH_STDOUT"] = "owner/repo"
@@ -114,6 +114,8 @@ def _run(wt: Path, root: Path, branch_type: str = "release"):
               "MOCK_GH_DETAIL_SEQ"):
         env.pop(k, None)
     env["MOCK_GH_ARGS_FILE"] = str(root / "gh_args.log")
+    env["MOCK_GH_REMOTE"] = str(root / "origin.git")
+    env.update(extra_env or {})
     return subprocess.run(["bash", str(SCRIPT), branch_type, VERSION],
                           cwd=wt, capture_output=True, text=True, env=env,
                           timeout=120)
@@ -173,7 +175,7 @@ def test_hotfix_from_a_linked_worktree(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     _git(origin, "merge-base", "--is-ancestor", hotfix_commit, "main")
     assert _git(origin, "rev-parse", f"{VERSION}^{{commit}}") == _git(origin, "rev-parse", "main")
-    assert f"Merge hotfix/{VERSION} back into develop" in _origin_log(origin, "develop")
+    assert _git(origin, "log", "--oneline", "develop..main") == ""
     assert _git(repo, "branch", "--show-current") == "develop"
     assert _git(repo, "rev-parse", "HEAD") == _git(origin, "rev-parse", "develop")
 
@@ -188,7 +190,7 @@ def test_origin_main_carries_the_release_and_the_tag(clean):
 def test_origin_develop_carries_the_back_merge_and_the_bump(clean):
     result, origin, _repo, _wt = clean
     log = _origin_log(origin, "develop")
-    assert f"Merge {SOURCE_BRANCH} back into develop" in log, result.stdout
+    assert _git(origin, "log", "--oneline", "develop..main") == ""
     assert "feat: something" in log, result.stdout
     assert _git(origin, "log", "-1", "--format=%s", "develop") == \
         "chore(develop): bump version for next development cycle"
@@ -220,7 +222,7 @@ def test_a_dirty_main_checkout_is_not_touched(dirty):
     assert (repo / "f.txt").read_text() == "local edit\n"
     # The release still fully reached origin.
     assert "feat: something" in _origin_log(origin, "main"), both
-    assert f"Merge {SOURCE_BRANCH} back into develop" in _origin_log(origin, "develop"), both
+    assert _git(origin, "log", "--oneline", "develop..main") == ""
 
 
 def test_a_dirty_main_checkout_gets_one_named_warning(dirty):
@@ -295,10 +297,30 @@ def test_the_pr_fallback_works_from_a_linked_worktree(blocked):
     assert "already used by worktree" not in both, both
     assert result.returncode == 0, both
     assert "Squash-merged PR #4242 to main" in result.stdout, both
-    assert f"Merge {SOURCE_BRANCH} back into develop" in _origin_log(origin, "develop")
+    assert _git(origin, "log", "--oneline", "develop..main") == ""
+    assert "Squashed release" in _origin_log(origin, "develop")
     assert _git(wt, "rev-parse", "HEAD") == _git(origin, "rev-parse", "develop")
     args = (root / "gh_args.log").read_text()
     assert "pr merge 4242" in args, args
+
+
+def test_linked_backmerge_behind_prints_recovery(tmp_path):
+    origin, main_checkout, wt = _setup(tmp_path)
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text(REJECT_MAIN_HOOK.replace("refs/heads/main", "refs/heads/develop"))
+    hook.chmod(0o755)
+
+    result = _run(wt, tmp_path, extra_env={"MOCK_GH_BACKMERGE_STATE": "BEHIND"})
+
+    assert result.returncode != 0
+    assert "BEHIND" in result.stdout
+    assert PR_URL in result.stdout
+    assert str(main_checkout) in result.stdout
+    assert "git pull --ff-only origin develop" in result.stdout
+    assert f"git branch -D {SOURCE_BRANCH}" in result.stdout
+    assert f"git push origin --delete {SOURCE_BRANCH}" in result.stdout
+    assert "pr merge" not in (tmp_path / "gh_args.log").read_text()
+    _git(origin, "show-ref", "--verify", f"refs/heads/{SOURCE_BRANCH}")
 
 
 # ── helpers, sourced ──────────────────────────────────────────────

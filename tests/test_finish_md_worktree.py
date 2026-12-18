@@ -265,6 +265,16 @@ def test_linked_blocks_are_valid_bash():
             subprocess.run(["bash", "-n"], input=block, text=True, check=True, capture_output=True)
 
 
+def test_linked_manual_release_back_merges_main_before_cleanup():
+    template = TEMPLATE.read_text(encoding="utf-8")
+    release = _bash_blocks(template.split("For a manual finish with `LINKED=true`:", 1)[1])[0]
+    backmerge, cleanup = release.split("# Cleanup", 1)
+    backmerge = backmerge.split("# Merge back to develop", 1)[1]
+    assert "git merge --no-ff origin/main" in backmerge
+    assert "git merge-base --is-ancestor origin/main origin/develop || exit $?" in backmerge
+    assert 'git push origin --delete "$CURRENT_BRANCH"' in cleanup
+
+
 def test_nonlinked_commands_match_origin_develop(feature_pr_block):
     template = TEMPLATE.read_text(encoding="utf-8")
     fallback = _bash_blocks(template.split("For `LINKED=false`:", 1)[1])[0]
@@ -279,7 +289,7 @@ def test_nonlinked_commands_match_origin_develop(feature_pr_block):
     def stripped_lines(block):
         return [line.strip() for line in block.strip().splitlines()]
 
-    # Golden blocks from origin/develop:commands/finish.md before #32.
+    # Feature blocks are unchanged since #32. The release block back-merges main (#62).
     assert stripped_lines(else_body(feature_pr_block)) == stripped_lines(
         '''
         gh pr merge $PR_NUMBER --squash --delete-branch
@@ -322,13 +332,15 @@ def test_nonlinked_commands_match_origin_develop(feature_pr_block):
         git push origin main --tags
 
         # Merge back to develop
-        git checkout develop
-        git pull origin develop
-        git merge --no-ff release/$VERSION -m "Merge release/$VERSION back into develop
+        git fetch origin main develop || exit $?
+        git checkout develop || exit $?
+        git pull --ff-only origin develop || exit $?
+        git merge --no-ff origin/main -m "Merge main into develop after $VERSION
 
-        Co-Authored-By: Claude <noreply@anthropic.com>"
-        git push origin develop
-        git fetch --prune origin   # drop stale remote-tracking refs for deleted branches
+        Co-Authored-By: Claude <noreply@anthropic.com>" || exit $?
+        git push origin develop || exit $?
+        git fetch --prune origin || exit $?
+        git merge-base --is-ancestor origin/main origin/develop || exit $?
 
         # Cleanup (unless --no-delete)
         git branch -d release/$VERSION

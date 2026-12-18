@@ -370,7 +370,7 @@ enter_target() {
     TARGET_REF=HEAD
   else
     git checkout "$b"
-    git pull origin "$b"
+    git pull --ff-only origin "$b"
     TARGET_REF="$b"
   fi
 }
@@ -821,6 +821,56 @@ push_main_or_fallback() {
   fi
 }
 
+print_backmerge_recovery() {
+  local pr_url="$1" main_sha="$2" holder
+
+  holder=$(worktree_holding develop) || holder=""
+  printf 'Continue from the checkout that holds develop (%q):\n' "${holder:-$MAIN_CHECKOUT}"
+  printf '  git switch develop\n'
+  printf 'When GitHub allows the merge and the PR still targets develop:\n'
+  printf '  gh pr merge %q --merge --match-head-commit %q --delete-branch=false\n' "$pr_url" "$main_sha"
+  printf 'After the PR is merged:\n'
+  printf '  git pull --ff-only origin develop\n'
+  printf '  git fetch origin main develop\n'
+  printf '  git merge-base --is-ancestor origin/main origin/develop\n'
+  printf 'If the ancestry check passes, run scripts/bump-version.sh patch if present.\n'
+  printf 'Review and commit the version changes, then run:\n'
+  printf '  git push origin develop\n'
+  printf 'After the bump is published, delete the release branch if authorized:\n'
+  printf '  git branch -D %q\n  git push origin --delete %q\n' "$SOURCE_BRANCH" "$SOURCE_BRANCH"
+}
+
+merge_develop_via_pr() {
+  local main_sha="$1" pr_url details base head sha state extra
+
+  pr_url=$(gh pr list --repo "$REPO" --head main --base develop --state open \
+    --json url,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].url // empty') ||
+    die "Could not look up the back-merge PR"
+  if [[ -z "$pr_url" ]]; then
+    pr_url=$(gh pr create --repo "$REPO" --head main --base develop \
+      --title "Back-merge main into develop ($VERSION)" \
+      --body "Preserve the published main history on develop after $VERSION.") ||
+      die "Could not open the back-merge PR"
+  fi
+
+  details=$(gh pr view "$pr_url" --repo "$REPO" \
+    --json baseRefName,headRefName,headRefOid,mergeStateStatus,isCrossRepository \
+    --jq '[.baseRefName, .headRefName, .headRefOid, .mergeStateStatus, .isCrossRepository] | @tsv') ||
+    die "Could not verify the back-merge PR: $pr_url"
+  IFS=$'\t' read -r base head sha state extra <<< "$details"
+  [[ "$base" == develop && "$head" == main && "$sha" == "$main_sha" && "$extra" == false ]] ||
+    die "Back-merge PR does not match the fetched main commit and develop base: $pr_url"
+  if [[ "$state" == BEHIND ]]; then
+    print_backmerge_recovery "$pr_url" "$main_sha"
+    die "Back-merge PR is BEHIND. Strict checks require an up-to-date head. Review $pr_url before continuing."
+  fi
+
+  if ! gh pr merge "$pr_url" --repo "$REPO" --merge --match-head-commit "$main_sha" --delete-branch=false; then
+    print_backmerge_recovery "$pr_url" "$main_sha"
+    die "Back-merge PR could not be merged. Check whether strict protection or a pending check blocked it: $pr_url"
+  fi
+}
+
 # print_finish_summary — the closing report, including the "nothing gated this
 # release" warning.
 #
@@ -976,6 +1026,14 @@ elif [[ $? -ne 1 ]]; then  # is_linked_worktree returns 1 for the main checkout 
   die "Could not resolve the worktree paths"
 fi
 
+if ! $DRY_RUN && ! $LINKED; then
+  git fetch origin develop || die "Could not fetch develop for preflight"
+  if git show-ref --verify --quiet refs/heads/develop; then
+    git merge-base --is-ancestor refs/heads/develop origin/develop ||
+      die "Local develop differs from origin/develop. Preserve and reconcile local commits before continuing."
+  fi
+fi
+
 # ── Phase 1: Merge to Main ────────────────────────────────────────
 
 log_phase "MERGE TO MAIN"
@@ -1031,41 +1089,34 @@ create_github_release "$VERSION"
 log_phase "MERGE TO DEVELOP"
 
 if $DRY_RUN; then
-  log "[dry-run] Would merge $SOURCE_BRANCH into develop"
+  log "[dry-run] Would merge published main into develop"
 else
+  git fetch origin main develop || die "Could not fetch published branches for the back-merge"
+  BACKMERGE_MAIN_SHA=$(git rev-parse --verify origin/main) || die "Published main is missing"
   enter_target develop
-  DEVELOP_REF="$TARGET_REF"
-
-  git merge --no-ff "$SOURCE_BRANCH" -m "$(cat <<EOF
-Merge $SOURCE_BRANCH back into develop
-
-Sync ${BRANCH_TYPE} artifacts from $VERSION:
-- Changelog with versioned section
-- Version bumps
-
-Co-Authored-By: Claude <noreply@anthropic.com>
-EOF
-)" || die "Merge to develop failed (conflict?)"
-
-  log_ok "Merged $SOURCE_BRANCH into develop"
-
-  # Sync main's --no-ff merge commit into develop's ancestry.
-  # Without this, GitHub shows develop as "1 commit behind main" because
-  # the merge commit on main (e.g., "Merge hotfix/v1.0.9 into main") is
-  # not an ancestor of develop — even though file content is identical.
-  git fetch origin main
-  if git log origin/main --not HEAD --oneline | grep -q .; then
-    log "Syncing main merge commit into develop ancestry..."
-    git merge origin/main -m "$(cat <<EOF
-Merge main into develop (sync $VERSION merge commit)
-
-Co-Authored-By: Claude <noreply@anthropic.com>
-EOF
-)" || log "⚠️  Main sync merge had conflicts (non-fatal, develop content is correct)"
-    log_ok "Develop ancestry now includes main's merge commit"
-  else
-    log_ok "Develop already includes all main commits"
+  [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/develop)" ]] ||
+    die "Local develop differs from origin/develop. Preserve and reconcile local commits before continuing."
+  if ! git merge-base --is-ancestor "$BACKMERGE_MAIN_SHA" origin/develop; then
+    # Keep local develop at its starting point until the push or PR lands.
+    git checkout --detach HEAD
+    git merge --no-ff "$BACKMERGE_MAIN_SHA" -m "Merge main into develop after $VERSION" ||
+      die "Back-merge of main into develop failed"
+    if ! DEVELOP_PUSH_ERR=$(git push origin HEAD:develop 2>&1 >/dev/null); then
+      printf '%s\n' "$DEVELOP_PUSH_ERR" >&2
+      case "$DEVELOP_PUSH_ERR" in
+        *GH006*|*GH013*|*"protected branch hook declined"*)
+          merge_develop_via_pr "$BACKMERGE_MAIN_SHA"
+          ;;
+        *) die "Failed to push back-merge to origin/develop" ;;
+      esac
+    fi
+    enter_target develop
   fi
+  DEVELOP_REF="$TARGET_REF"
+  git fetch origin develop || die "Could not verify published develop after back-merge"
+  git merge-base --is-ancestor "$BACKMERGE_MAIN_SHA" origin/develop ||
+    die "Published develop does not contain main's back-merge commit"
+  log_ok "Published develop includes the main history through $BACKMERGE_MAIN_SHA"
 fi
 
 # ── Phase 5: Bump Develop Version ─────────────────────────────────
@@ -1122,6 +1173,10 @@ log_phase "CLEANUP"
 if $DRY_RUN; then
   log "[dry-run] Would delete $SOURCE_BRANCH (local + remote)"
 else
+  git fetch origin main develop || die "Could not refresh published branches before cleanup"
+  git merge-base --is-ancestor origin/main origin/develop ||
+    die "Published develop is missing commits from main. Kept $SOURCE_BRANCH for recovery."
+
   # Delete local branch (-D force because squash merge creates different SHA,
   # so git branch -d fails with "not fully merged")
   git branch -D "$SOURCE_BRANCH" 2>/dev/null && log_ok "Deleted local $SOURCE_BRANCH" || log_skip "Local $SOURCE_BRANCH already deleted"
