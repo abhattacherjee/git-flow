@@ -87,14 +87,15 @@ def parse_base_flag(cmd: str) -> Optional[str]:
 # Whitespace lookarounds reject digits adjacent to non-whitespace, which
 # happens to skip most flag tokens (--commit-id=abc123, etc.). Does NOT
 # actively parse flags — see issue tracker for shlex-based hardening.
-_PR_NUM_RE = re.compile(r"/pull/(\d+)|(?<!\S)(\d+)(?!\S)")
+_PR_NUM_RE = re.compile(
+    r"""(?P<url>https?://[^\s'"]+)?/pull/(?P<url_num>\d+)|(?<!\S)(?P<num>\d+)(?!\S)"""
+)
 
 
-def parse_pr_number(cmd: str) -> Optional[str]:
-    """Extract the PR number from a `gh pr merge` command.
+def _parse_pr(cmd: str) -> Optional[tuple[str, str]]:
+    """Return a `gh pr merge` command's PR number and what to look it up by.
 
-    Recognizes bare integers (`gh pr merge 42`) and PR URLs (`.../pull/42`).
-    Returns None if no number is present (gh would resolve from current branch).
+    A full PR URL is looked up whole, because the PR can be in another repository.
     """
     # Strip the "gh pr merge" prefix and look at the rest.
     idx = cmd.find("gh pr merge")
@@ -103,9 +104,21 @@ def parse_pr_number(cmd: str) -> Optional[str]:
     tail = cmd[idx + len("gh pr merge"):]
     # Filter out tokens that start with `-` (flags) by matching only standalone
     # numeric tokens or /pull/<num>.
-    for m in _PR_NUM_RE.finditer(tail):
-        return m.group(1) or m.group(2)
-    return None
+    m = _PR_NUM_RE.search(tail)
+    if m is None:
+        return None
+    number = m["num"] or m["url_num"]
+    return number, m[0] if m["url"] else number
+
+
+def parse_pr_number(cmd: str) -> Optional[str]:
+    """Extract the PR number from a `gh pr merge` command.
+
+    Recognizes bare integers (`gh pr merge 42`) and PR URLs (`.../pull/42`).
+    Returns None if no number is present (gh would resolve from current branch).
+    """
+    pr = _parse_pr(cmd)
+    return pr[0] if pr else None
 
 
 _BACKTICK_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
@@ -214,7 +227,7 @@ def _shell_spans(
                 continue
             elif text.startswith("<<<", i):  # here-string
                 if not parens:
-                    yield "operator", i, i + 3
+                    yield "here_string", fd_start, i + 3
                     word_start = i + 3
                 i += 3
                 continue
@@ -334,10 +347,10 @@ def has_develop_branch(cwd: Optional[str] = None) -> bool:
 
 
 def pr_refs_for(
-    pr_num: str, cwd: Optional[str] = None, repo: Optional[str] = None
+    pr: str, cwd: Optional[str] = None, repo: Optional[str] = None
 ) -> Optional[tuple[str, str]]:
-    """Return (baseRefName, headRefName) for a PR number, or None on failure."""
-    args = ["gh", "pr", "view", pr_num, "--json", "baseRefName,headRefName"]
+    """Return (baseRefName, headRefName) for a PR number or URL, or None on failure."""
+    args = ["gh", "pr", "view", pr, "--json", "baseRefName,headRefName"]
     if repo is not None:
         args.extend(["--repo", repo])
     raw = _run(args, timeout=10.0, cwd=cwd)
@@ -379,12 +392,14 @@ class Decision:
     reason: str = ""
 
 
-def diag_wrong_base_pr(*, pr_num: str, actual: str, expected: str, branch_type: str) -> str:
+def diag_wrong_base_pr(
+    *, pr_num: str, actual: str, expected: str, branch_type: str, lookup: Optional[str] = None,
+) -> str:
     return (
         f'✗ ABORTING: PR #{pr_num} has base "{actual}", expected "{expected}".\n'
         f"{branch_type} branches must merge to {expected}, not {actual}.\n\n"
         f"To fix:\n"
-        f"  gh pr edit {pr_num} --base {expected}\n\n"
+        f"  gh pr edit {lookup or pr_num} --base {expected}\n\n"
         f"Then re-run."
     )
 
@@ -496,8 +511,8 @@ def _merge_repo(cmd: str) -> Optional[str]:
 def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
     """Validate a single `gh pr merge ...` command segment."""
     repo = _merge_repo(cmd)
-    pr_num = parse_pr_number(cmd)
-    if pr_num is None:
+    pr = _parse_pr(cmd)
+    if pr is None:
         # gh resolves from current branch when the number is omitted.
         branch = current_branch(cwd=cwd)
         if branch is None:
@@ -505,8 +520,10 @@ def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
         pr_num = pr_for_branch(branch, cwd=cwd, repo=repo)
         if pr_num is None:
             return Decision(allow=True)  # gh would fail naturally
+        pr = pr_num, pr_num
 
-    refs = pr_refs_for(pr_num, cwd=cwd, repo=repo)
+    pr_num, lookup = pr
+    refs = pr_refs_for(lookup, cwd=cwd, repo=repo)
     if refs is None:
         return Decision(allow=True)  # gh failure — fail open
     actual_base, head = refs
@@ -520,6 +537,7 @@ def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
             allow=False,
             reason=diag_wrong_base_pr(
                 pr_num=pr_num,
+                lookup=lookup,
                 actual=actual_base,
                 expected=canonical_base(bases),
                 branch_type=_branch_type_label(head),
@@ -532,12 +550,25 @@ _CMDSUB_PLACEHOLDER = "$__cmdsub__"
 # Preserve legacy detection on shlex parse failures.
 _GH_PR_CREATE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+create\b")
 _GH_PR_MERGE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+merge\b")
+_FLAGS = r"(?:\s+-\S+(?:\s+[^-\s]\S*)?)*"
+# After a parse failure, also match gh by path, with global flags, or at the
+# start of a wrapped script.
+_GH_PR_FALLBACK_RE = re.compile(
+    r"""(?:^|[\s;&|]|(?:\s-\w*c|\beval|<<<)\s*\$?['"])(?:[^\s;&|()'"`]*/)?gh"""
+    rf"""(?P<gh_flags>{_FLAGS})\s+pr(?P<pr_flags>{_FLAGS})\s+(?P<subcommand>create|merge)\b"""
+)
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
+_COMMAND_OPTION_RE = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
 
 def _targets_in_words(tokens: list[str], subcommand: str) -> Iterator[str]:
     """Match gh with global options before or after pr in one command's argv."""
+    j = 0
     for k, token in enumerate(tokens):
-        if token != "gh":
+        if k < j:
+            continue  # Already read as an option of the previous gh.
+        # A variable or a substitution can hold the path to gh.
+        if os.path.basename(token) != "gh" and not token.startswith("$"):
             continue
         j = k + 1
         repo = None
@@ -560,6 +591,34 @@ def _targets_in_words(tokens: list[str], subcommand: str) -> Iterator[str]:
             yield shlex.join(["gh", "pr", subcommand, *args])
 
 
+def _scripts_in_words(tokens: list[str]) -> Iterator[str]:
+    """Find words that eval or a shell's -c option may run as commands.
+
+    Every word after -c counts, so an option between -c and the script hides nothing.
+    """
+    in_shell = False
+    for k, token in enumerate(tokens):
+        if token == "eval":
+            yield " ".join(tokens[k + 1:])
+            return
+        if in_shell and _COMMAND_OPTION_RE.fullmatch(token):
+            yield from tokens[k + 1:]
+            return
+        in_shell = in_shell or os.path.basename(token) in _SHELLS
+
+
+def _fallback_targets(source: str, subcommand: str) -> Iterator[str]:
+    """Match commands that shlex cannot parse and the legacy pattern misses."""
+    legacy_re = _GH_PR_CREATE_RE if subcommand == "create" else _GH_PR_MERGE_RE
+    for m in _GH_PR_FALLBACK_RE.finditer(source):
+        if m["subcommand"] != subcommand or legacy_re.fullmatch(m[0]):
+            continue
+        # An unmatched quote would otherwise become part of a flag's value.
+        target = f"gh pr {subcommand}" + re.sub(r"['\"`]", " ", source[m.end():])
+        repo = _merge_repo(m["pr_flags"] + m["gh_flags"])
+        yield target if repo is None else f"{target} --repo {repo}"
+
+
 def _script_targets(
     script: str, subcommand: str, *, depth: int, in_quoted_substitution: bool = False,
 ) -> Iterator[str]:
@@ -570,15 +629,20 @@ def _script_targets(
         )
 
 
-def _command_words(chunks: list[str]) -> Iterator[str]:
-    """Read a command split at redirects, omitting each redirect's target word."""
-    for i, chunk in enumerate(chunks):
+def _command_words(chunks: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """Read a command split at redirects. Return its words and its here-strings."""
+    words = []
+    here_strings = []
+    for redirect, chunk in chunks:
         lex = shlex.shlex(chunk, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         lex.commenters = ""  # _shell_spans already removed shell comments.
-        if i:
-            next(lex, None)
-        yield from lex
+        if redirect:
+            target = next(lex, "")
+            if redirect == "here_string":
+                here_strings.append(target)
+        words.extend(lex)
+    return words, here_strings
 
 
 def _gh_pr_targets(
@@ -591,6 +655,8 @@ def _gh_pr_targets(
     targets = []
     commands = []
     chunks = []
+    quoted_bodies = []
+    redirect = ""
     words = []
     start = 0
     for kind, left, right in _shell_spans(
@@ -598,10 +664,11 @@ def _gh_pr_targets(
         in_quoted_substitution=in_quoted_substitution, depth=depth,
     ):
         words.append(source[start:left])
-        if kind in ("chain", "operator", "redirect"):
-            chunks.append("".join(words))
+        if kind in ("chain", "operator", "redirect", "here_string"):
+            chunks.append((redirect, "".join(words)))
             words = []
-            if kind != "redirect":
+            redirect = kind if kind in ("redirect", "here_string") else ""
+            if not redirect:
                 commands.append(chunks)
                 chunks = []
         elif kind.endswith("substitution"):
@@ -609,10 +676,10 @@ def _gh_pr_targets(
             body = body[2:] if body.startswith("$(") else body[1:]
             if not kind.startswith("open_"):
                 body = body[:-1]
-            targets.extend(_script_targets(
-                body, subcommand, depth=depth + 1,
-                in_quoted_substitution=kind in ("quoted_substitution", "open_quoted_substitution"),
-            ))
+            if kind in ("quoted_substitution", "open_quoted_substitution"):
+                quoted_bodies.append(body)
+            else:
+                targets.extend(_script_targets(body, subcommand, depth=depth + 1))
             words.append(_CMDSUB_PLACEHOLDER)
         elif kind in ("expanding_script", "expanding_data"):
             targets.extend(_gh_pr_targets(
@@ -633,18 +700,30 @@ def _gh_pr_targets(
             body = re.sub(r"\\([$`\\])", r"\1", "".join(words))
             targets.extend(_script_targets(body, subcommand, depth=depth))
         return targets
-    chunks.append("".join(words))
+    chunks.append((redirect, "".join(words)))
     commands.append(chunks)
 
     outer_targets = []
+    scripts = []
     try:
         for chunks in commands:
-            outer_targets.extend(_targets_in_words(list(_command_words(chunks)), subcommand))
+            tokens, here_strings = _command_words(chunks)
+            outer_targets.extend(_targets_in_words(tokens, subcommand))
+            scripts.extend(here_strings)
+            scripts.extend(_scripts_in_words(tokens))
     except ValueError:
         legacy_re = _GH_PR_CREATE_RE if subcommand == "create" else _GH_PR_MERGE_RE
-        if legacy_re.search(" " + source):
-            targets.append(segment)
-        return targets
+        outer_targets = [segment] if legacy_re.search(" " + source) else []
+        outer_targets.extend(_fallback_targets(source, subcommand))
+    for body in quoted_bodies:
+        # A heredoc in "$(...)" is data unless its output may become a script.
+        targets.extend(_script_targets(
+            body, subcommand, depth=depth + 1, in_quoted_substitution=not scripts,
+        ))
+    for script in scripts:
+        # Double quotes drop these backslashes, but shlex keeps them.
+        script = re.sub(r"\\([$`])", r"\1", script)
+        targets.extend(_script_targets(script, subcommand, depth=depth + 1))
     targets.extend(outer_targets)
     return targets
 

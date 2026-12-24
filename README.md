@@ -60,6 +60,10 @@ Flow branches:
 2. `gh pr merge` against a PR whose `baseRefName` does not match the
    branch-type matrix below.
 
+The hook also reads scripts passed to a shell (`bash -c`, `eval`, `<<<` and
+heredocs). It cannot see a script file, a script piped from `echo`, or one run
+by another program such as `ssh` or `python -c`.
+
 | Branch | Required base |
 | --- | --- |
 | `feature/*` | `develop` |

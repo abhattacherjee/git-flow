@@ -24,30 +24,30 @@ Each rule errs towards scanning too much. A guard that guesses who runs a string
 
 Delegate: claude — no Codex builds until Dec 29, and it edits a guard.
 
-- [ ] E2E deny tests: `bash -c`, `sh -c`, `eval`, `bash <<<`, an absolute path, and the quoted-heredoc forms.
-- [ ] E2E allow tests: the same wrappers with the right base, and wrapper text that is data.
-- [ ] Implement design points 1 to 4.
+- [x] E2E deny tests: `bash -c`, `sh -c`, `eval`, `bash <<<`, an absolute path, and the quoted-heredoc forms.
+- [x] E2E allow tests: the same wrappers with the right base, and wrapper text that is data.
+- [x] Implement design points 1 to 4.
 
 ## Task 2: Parse-failure fallback
 
 Delegate: claude — no Codex builds until Dec 29, and it edits a guard.
 
-- [ ] E2E tests with `-R` and `--repo` after an ANSI-C string, for create and merge. The merge test checks the stub's argument log.
-- [ ] Implement design point 5.
+- [x] E2E tests with `-R` and `--repo` after an ANSI-C string, for create and merge. The merge test checks the stub's argument log.
+- [x] Implement design point 5.
 
 ## Task 3: Merge by URL
 
 Delegate: claude — no Codex builds until Dec 29, and it edits a guard.
 
-- [ ] E2E tests: the lookup names `other/repo`, a merge into `main` by URL is denied, and a number before a URL in `--body` still wins.
-- [ ] Implement design point 6.
+- [x] E2E tests: the lookup names `other/repo`, a merge into `main` by URL is denied, and a number before a URL in `--body` still wins.
+- [x] Implement design point 6.
 
 ## Task 4: Docs and decision comparison
 
 Delegate: claude — short prose, and a check of the whole branch.
 
-- [ ] CHANGELOG and README.
-- [ ] Run every e2e test command inside `bash -c`, `eval` and `bash <<<`. The decision must match the bare command. Explain each exception.
+- [x] CHANGELOG and README.
+- [x] Run every e2e test command inside `bash -c`, `eval` and `bash <<<`. The decision must match the bare command. Explain each exception.
 
 ## Failure modes
 
