@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Synced harden-repo hooks to v1.6.1 (fleet-sync).
 - Synced harden-repo hooks to v1.5.1 (fleet-sync).
 
 ### Fixed
