@@ -658,7 +658,8 @@ def test_create_with_redirection_wrong_base_denied(feature_repo, gh_stub, run_ho
 
 
 @pytest.mark.parametrize("redir", [
-    "2>/dev/null", "<input", '>>"a b"', ">&2", "<&0", "&>log", "<>file", ">|out", "0<<<y",
+    "2>/dev/null", "<input", '>>"a b"', ">&2", "<&0", "&>log", "<>file", ">|out", "0<<<7",
+    "0<<7",
 ])
 def test_merge_with_redirection_denies_named_pr(redir, feature_repo, gh_stub, run_hook):
     gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
@@ -697,10 +698,18 @@ def test_wrapped_create_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
     "if true; then eval 'gh pr create --base main'; fi",
     "command eval 'gh pr create --base main'",
     "eval \"bash -c 'gh pr create --base main'\"",
+    "bash -cx 'gh pr create --base main'",
+    "bash -c $'bash -c \"gh pr create --base main\"'",
+    "bash -c $'eval \"gh pr create --base main\"'",
+    "bash <<EOF -c 'gh pr create --base main'\nEOF",
+    r"bash -c $'cd .\ngh pr create --base main'",
+    'bash -c $"gh pr create --base main"',
+    "ev$\"al\" 'gh pr create --base main'",
 ], ids=[
     "shell-path", "option-cluster", "option-value", "option-after-c", "prefixes", "chain-in-script",
     "nested", "gh-from-substitution", "pipeline", "eval-bare", "eval-joined", "eval-assignment",
-    "eval-then", "eval-command", "eval-nested",
+    "eval-then", "eval-command", "eval-nested", "c-before-letter", "ansi-c-nested-shell",
+    "ansi-c-nested-eval", "heredoc-before-c", "ansi-c-newline", "locale-string", "locale-string-eval",
 ])
 def test_wrapper_variants_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
     code, out, err = run_hook(_payload(cmd), feature_repo)
@@ -727,6 +736,13 @@ def test_here_string_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
     code, out, err = run_hook(_payload(cmd), feature_repo)
     assert code == 0
     assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh", "zsh", "dash", "ksh", "ash", "fish"])
+def test_each_shell_script_wrong_base_denied(shell, feature_repo, gh_stub, run_hook):
+    code, out, _ = run_hook(_payload(f"{shell} -c 'gh pr create --base main'"), feature_repo)
+    assert code == 0
     _assert_deny(out, "cannot create", '--base "main"')
 
 
@@ -767,10 +783,12 @@ def test_wrapper_runs_escaped_substitution_denied(cmd, feature_repo, gh_stub, ru
     "bash scripts/note.sh 'gh pr create --base main'",
     "git commit -m \"run bash -c 'gh pr create --base main'\"",
     "ls /opt/homebrew/bin/gh",
+    "grep -c 'gh pr create --base main' notes.md",
 ], ids=[
     "bash-c", "sh-c-chain", "eval", "here-string", "gh-path", "here-string-body", "base-after-here-string",
     "echo-heredoc",
     "wrapped-pr-body", "wrapped-mention", "script-argument", "commit-message", "gh-path-only",
+    "c-option-of-non-shell",
 ])
 def test_wrapper_without_wrong_base_allowed(cmd, feature_repo, gh_stub, run_hook):
     _assert_allow(*run_hook(_payload(cmd), feature_repo))
@@ -816,7 +834,7 @@ def test_merge_variable_repo_is_not_read_as_gh(feature_repo, gh_stub, run_hook, 
     ]
 
 
-# $'it\'s' makes shlex raise, so these commands reach the pattern fallback.
+# In an ANSI-C string, \' does not close the quote. shlex alone cannot read that.
 @pytest.mark.parametrize("cmd", [
     r"gh -R o/r pr create --base main --title $'it\'s'",
     r"gh --repo o/r pr create --base main --title $'it\'s'",
@@ -826,12 +844,73 @@ def test_merge_variable_repo_is_not_read_as_gh(feature_repo, gh_stub, run_hook, 
     r"bash -c $'gh pr create --title \'x --base main'",
     r"eval $'gh -R o/r pr create --title \'x --base main'",
     r"bash <<< $'gh pr create --title \'x --base main'",
-], ids=["short", "long", "equals", "after-pr", "path", "bash-c", "eval", "here-string"])
-def test_parse_failure_create_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
+    r""" "gh" -R o/r pr create --base main --title $'it\'s'""",
+    r""" "$GH" pr create --base main --title $'it\'s'""",
+    r"bash -cx $'gh pr create --title \'x --base main'",
+    r"bash -c -e $'gh pr create --title \'x --base main'",
+    r"bash -c -- $'gh pr create --title \'x --base main'",
+], ids=[
+    "short", "long", "equals", "after-pr", "path", "bash-c", "eval", "here-string",
+    "quoted-gh", "quoted-variable", "c-before-letter", "option-after-c", "end-of-options",
+])
+def test_ansi_c_create_wrong_base_denied(cmd, feature_repo, gh_stub, run_hook):
     code, out, err = run_hook(_payload(cmd), feature_repo)
     assert code == 0
     assert "Traceback" not in err
     _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("cmd", [
+    r"echo $$'a\'; gh pr create --base main; echo 'b'",
+    """echo "$'" && gh pr create --base main && echo "'" """,
+    "cat <<EOF\n$'$(gh pr create --base main)'\nEOF",
+    r"echo $(echo $'\'') ; gh pr create --base main",
+    "gh pr create --base $'main'",
+    """echo "$'$(gh pr create --base main)'" """,
+    r"echo $(echo $'\')') ; $GH pr create --base main",
+    "$($'true')gh pr create --base main",
+    '$(true$"")gh pr create --base main',
+], ids=[
+    "process-id", "inside-double-quotes", "heredoc-prose", "inside-substitution", "base-value",
+    "substitution-inside-double-quotes", "paren-in-substitution", "ansi-c-before-gh",
+    "locale-before-gh",
+])
+def test_dollar_quote_does_not_hide_create(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+# An unclosed quote makes shlex raise, so these reach the pattern fallback.
+@pytest.mark.parametrize("opener", [
+    "gh -R o/r pr create", "gh --repo o/r pr create", "gh --repo=o/r pr create",
+    "gh pr -R o/r create", "/opt/homebrew/bin/gh pr create", "true|gh -R o/r pr create",
+], ids=["short", "long", "equals", "after-pr", "path", "after-pipe"])
+@pytest.mark.parametrize("base", ["main", "develop"])
+def test_unclosed_quote_create(opener, base, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(f'{opener} --base {base} --title "oops'), feature_repo)
+    if base == "develop":
+        _assert_allow(code, out, err)
+    else:
+        assert "Traceback" not in err
+        _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("opener", ["gh pr -R owner/repo merge", "gh -R owner/repo pr merge"],
+                         ids=["after-pr", "before-pr"])
+def test_unclosed_quote_merge_views_pr_in_selected_repo(
+    opener, feature_repo, gh_stub, run_hook, tmp_path,
+):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    cmd = f'{opener} 42 --subject "oops'
+    code, out, _ = run_hook(_payload(cmd), feature_repo, {"MOCK_GH_ARGS_FILE": str(log)})
+    assert code == 0
+    _assert_deny(out, "PR #42")
+    assert log.read_text().splitlines() == [
+        "pr view 42 --json baseRefName,headRefName --repo owner/repo",
+    ]
 
 
 @pytest.mark.parametrize("cmd", [
@@ -887,4 +966,67 @@ def test_merge_number_before_url_in_body_views_number(feature_repo, gh_stub, run
     log = tmp_path / "gh.args"
     cmd = "gh pr merge 42 --body 'After https://github.com/other/repo/pull/5'"
     _assert_allow(*run_hook(_payload(cmd), feature_repo, {"MOCK_GH_ARGS_FILE": str(log)}))
+    assert log.read_text().splitlines() == ["pr view 42 --json baseRefName,headRefName"]
+
+
+@pytest.mark.parametrize("args", [
+    "--body 'See https://github.com/other/repo/pull/7' 42",
+    "-sb 'fix 7 things' 42",
+    "-b 'fix 7 things' 42",
+    "-t 'fix 7 things' 42",
+    "--subject 'fix 7 things' 42",
+    "-A 'a 7 b' 42",
+    "--author-email 'a 7 b' 42",
+    "-F 'notes 7 .md' 42",
+    "--body-file 'notes 7 .md' 42",
+    "--match-head-commit 7 42",
+    "-R 7 42",
+    "--repo 7 42",
+    "--subject 'fix 7 things' -bx 42",
+    "--subject 'fix 7 things' --body=x 42",
+])
+def test_merge_reads_number_after_flag_values(args, feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"develop","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    env = {"MOCK_GH_ARGS_FILE": str(log)}
+    _assert_allow(*run_hook(_payload(f"gh pr merge {args}"), feature_repo, env))
+    lines = log.read_text().splitlines()
+    assert [line.split(" --repo ")[0] for line in lines] == [
+        "pr view 42 --json baseRefName,headRefName",
+    ]
+
+
+def test_merge_word_that_only_holds_a_url_views_number(feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"develop","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    cmd = "gh pr merge see:https://github.com/other/repo/pull/5"
+    _assert_allow(*run_hook(_payload(cmd), feature_repo, {"MOCK_GH_ARGS_FILE": str(log)}))
+    assert log.read_text().splitlines() == ["pr view 5 --json baseRefName,headRefName"]
+
+
+def test_merge_by_url_with_tail_views_url(feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"develop","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    url = "https://github.com/other/repo/pull/5/files"
+    env = {"MOCK_GH_ARGS_FILE": str(log)}
+    _assert_allow(*run_hook(_payload(f"gh pr merge {url}"), feature_repo, env))
+    assert log.read_text().splitlines() == [f"pr view {url} --json baseRefName,headRefName"]
+
+
+def test_merge_by_url_with_variable_views_number(feature_repo, gh_stub, run_hook, tmp_path):
+    """gh runs without a shell here, so a URL holding $ORG would not be found."""
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    cmd = 'gh pr merge "https://github.com/$ORG/app/pull/42"'
+    code, out, _ = run_hook(_payload(cmd), feature_repo, {"MOCK_GH_ARGS_FILE": str(log)})
+    assert code == 0
+    _assert_deny(out, "PR #42")
+    assert log.read_text().splitlines() == ["pr view 42 --json baseRefName,headRefName"]
+
+
+def test_eval_merge_looks_up_once(feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"develop","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    env = {"MOCK_GH_ARGS_FILE": str(log)}
+    _assert_allow(*run_hook(_payload("eval gh pr merge 42"), feature_repo, env))
     assert log.read_text().splitlines() == ["pr view 42 --json baseRefName,headRefName"]

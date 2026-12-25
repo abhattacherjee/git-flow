@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = REPO_ROOT / "hooks" / "check-pr-base.py"
 
@@ -99,6 +101,45 @@ def test_parse_pr_number_missing_returns_none():
     assert hook.parse_pr_number("gh pr merge --squash") is None
 
 
+# _decode_ansi_c ------------------------------------------------------------
+
+@pytest.mark.parametrize("text, expected", [
+    (r"\n\t\r\a\b\f\v", "\n\t\r\a\b\f\v"),
+    (r"\e\E", "\x1b\x1b"),
+    (r"""\\\'\"\?""", """\\'"?"""),
+    (r"\x41\x9z", "A\tz"),
+    (r"\u41\u00e9\U1F600", "A\u00e9\U0001F600"),
+    (r"\101\7x\501", "A\x07xA"),
+    (r"\cA\ca\c?", "\x01\x01\x7f"),
+    (r"\c\\x", "\x1cx"),
+    (r"\z\x" + "\\", "\\z\\x\\"),
+    (r"\ud800\UFFFFFFFF", "\ufffd\ufffd"),
+    (r"a\0b", "a"),
+    (r"a\400b", "a"),
+    (r"a\c@b", "a"),
+], ids=[
+    "control", "escape", "quoting", "hex", "unicode", "octal", "control-letter",
+    "control-backslash", "unknown", "out-of-range", "nul", "octal-nul", "control-nul",
+])
+def test_decode_ansi_c(text, expected):
+    assert hook._decode_ansi_c(text) == expected
+
+
+# dispatch ------------------------------------------------------------------
+
+@pytest.mark.parametrize("subcommand", ["create", "merge"])
+def test_dispatch_checks_a_repeated_target_once(subcommand, monkeypatch):
+    seen = []
+
+    def check(target, cwd=None):
+        seen.append(target)
+        return hook.Decision(allow=True)
+
+    monkeypatch.setattr(hook, f"check_{subcommand}", check)
+    hook.dispatch(f"eval gh pr {subcommand} 42")
+    assert seen == [f"gh pr {subcommand} 42"]
+
+
 # split_command_chain -------------------------------------------------------
 
 def test_split_chain_bare():
@@ -118,6 +159,11 @@ def test_split_chain_semicolon():
 def test_split_chain_or():
     parts = hook.split_command_chain("a || b")
     assert [p.strip() for p in parts] == ["a", "b"]
+
+
+def test_split_chain_ansi_c_string():
+    cmd = "echo $'a\\\n\\'; b'"
+    assert hook.split_command_chain(cmd) == [cmd]
 
 
 def test_split_chain_mixed():

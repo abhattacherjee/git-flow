@@ -87,28 +87,7 @@ def parse_base_flag(cmd: str) -> Optional[str]:
 # Whitespace lookarounds reject digits adjacent to non-whitespace, which
 # happens to skip most flag tokens (--commit-id=abc123, etc.). Does NOT
 # actively parse flags — see issue tracker for shlex-based hardening.
-_PR_NUM_RE = re.compile(
-    r"""(?P<url>https?://[^\s'"]+)?/pull/(?P<url_num>\d+)|(?<!\S)(?P<num>\d+)(?!\S)"""
-)
-
-
-def _parse_pr(cmd: str) -> Optional[tuple[str, str]]:
-    """Return a `gh pr merge` command's PR number and what to look it up by.
-
-    A full PR URL is looked up whole, because the PR can be in another repository.
-    """
-    # Strip the "gh pr merge" prefix and look at the rest.
-    idx = cmd.find("gh pr merge")
-    if idx < 0:
-        return None
-    tail = cmd[idx + len("gh pr merge"):]
-    # Filter out tokens that start with `-` (flags) by matching only standalone
-    # numeric tokens or /pull/<num>.
-    m = _PR_NUM_RE.search(tail)
-    if m is None:
-        return None
-    number = m["num"] or m["url_num"]
-    return number, m[0] if m["url"] else number
+_PR_NUM_RE = re.compile(r"/pull/(\d+)|(?<!\S)(\d+)(?!\S)")
 
 
 def parse_pr_number(cmd: str) -> Optional[str]:
@@ -117,8 +96,38 @@ def parse_pr_number(cmd: str) -> Optional[str]:
     Recognizes bare integers (`gh pr merge 42`) and PR URLs (`.../pull/42`).
     Returns None if no number is present (gh would resolve from current branch).
     """
-    pr = _parse_pr(cmd)
-    return pr[0] if pr else None
+    # Strip the "gh pr merge" prefix and look at the rest.
+    idx = cmd.find("gh pr merge")
+    if idx < 0:
+        return None
+    tail = cmd[idx + len("gh pr merge"):]
+    # Filter out tokens that start with `-` (flags) by matching only standalone
+    # numeric tokens or /pull/<num>.
+    for m in _PR_NUM_RE.finditer(tail):
+        return m.group(1) or m.group(2)
+    return None
+
+
+_PR_URL_RE = re.compile(r"https?://[^/\s]+/[^/\s]+/[^/\s]+/pull/(\d+)(?:[/?#].*)?")
+# `gh pr merge` flags whose value is the next word. In a short cluster, only
+# when the first of these letters is also the last letter.
+_MERGE_VALUE_FLAG_RE = re.compile(
+    r"--(?:author-email|body|body-file|subject|match-head-commit|repo)|-[^-AbFtR]*[AbFtR]"
+)
+
+
+def _merge_selector(cmd: str) -> Optional[str]:
+    """Return the word of a `gh pr merge ...` command that names the PR, or None."""
+    try:
+        args = iter(shlex.split(cmd)[3:])
+    except ValueError:
+        return None
+    for arg in args:
+        if not arg.startswith("-"):
+            return arg
+        if _MERGE_VALUE_FLAG_RE.fullmatch(arg):
+            next(args, None)
+    return None
 
 
 _BACKTICK_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
@@ -126,11 +135,43 @@ _HEREDOC_RE = re.compile(
     r"""<<(-?)[ \t]*('[^'\n]*'|"[^"\n]*"|\\?[^\s;&|()<>\\"']+)(?=[\s;&|()<>]|$)"""
 )
 _REDIRECT_RE = re.compile(r"&>>?|>>|>&|<&|<>|>\||[<>]")
+_ANSI_C_RE = re.compile(r"\$'(?:\\.|[^'\\])*'", re.DOTALL)
+_ANSI_C_ESCAPE_RE = re.compile(
+    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c(?:\\\\|.)|.)",
+    re.DOTALL,
+)
+_ANSI_C_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
 _MAX_SCAN_DEPTH = 32
 
 
 class _ScanTooDeep(Exception):
     """The command exceeds the heredoc and substitution nesting limit."""
+
+
+def _ansi_c_char(match: re.Match) -> str:
+    """Return the character for one backslash escape of a $'...' string."""
+    escape = match[1]
+    head, rest = escape[0], escape[1:]
+    if head in "xuU" and rest:
+        code = int(rest, 16)
+    elif head in "01234567":
+        code = int(escape, 8) & 0xFF  # Bash keeps one byte.
+    elif head == "c" and rest:
+        code = 0x7F if rest[0] == "?" else ord(rest[0]) & 0x1F
+    else:
+        return _ANSI_C_ESCAPES.get(escape, match[0])
+    # A surrogate or too large a value would raise later and allow the command.
+    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+        return "\ufffd"
+    return chr(code)
+
+
+def _decode_ansi_c(text: str) -> str:
+    """Decode the text between the quotes of $'...'. Bash ends the string at a NUL."""
+    return _ANSI_C_ESCAPE_RE.sub(_ansi_c_char, text).split("\0", 1)[0]
 
 
 def _heredoc_spans(
@@ -177,6 +218,17 @@ def _shell_spans(
             word = text[word_start:i]
             fd_start = word_start if word.isascii() and word.isdigit() else i
             word_start = i + 1
+        if ch == "$" and not quote and not in_prose:
+            if text.startswith("$$", i):  # The process id. A quote after it is a normal one.
+                i += 2
+                continue
+            if match := _ANSI_C_RE.match(text, i):
+                if not parens:
+                    yield "ansi_c", i, match.end()
+                i = match.end()
+                continue
+            if not parens and text.startswith('$"', i):
+                yield "dollar_quote", i, i + 1
         if not quote and not in_prose and text.startswith("\\$(", i):
             # The escaped dollar does not open a command substitution. Keep
             # its apparent body out of the search for command words as well.
@@ -235,7 +287,7 @@ def _shell_spans(
                 match = _HEREDOC_RE.match(text, i)
                 if match:
                     if not parens:
-                        yield "operator", i, i + 2
+                        yield "redirect", fd_start, match.start(2)
                         word_start = match.end()
                     dash, delimiter = match.groups()
                     heredocs.append((dash, delimiter))
@@ -511,18 +563,23 @@ def _merge_repo(cmd: str) -> Optional[str]:
 def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
     """Validate a single `gh pr merge ...` command segment."""
     repo = _merge_repo(cmd)
-    pr = _parse_pr(cmd)
-    if pr is None:
-        # gh resolves from current branch when the number is omitted.
-        branch = current_branch(cwd=cwd)
-        if branch is None:
-            return Decision(allow=True)
-        pr_num = pr_for_branch(branch, cwd=cwd, repo=repo)
+    selector = _merge_selector(cmd) or ""
+    url = _PR_URL_RE.fullmatch(selector)
+    # gh runs without a shell here, so it would not find a URL that holds a $.
+    if url and "$" not in selector:
+        pr_num, lookup = url[1], selector
+    else:
+        pr_num = selector if selector.isdigit() else parse_pr_number(cmd)
         if pr_num is None:
-            return Decision(allow=True)  # gh would fail naturally
-        pr = pr_num, pr_num
+            # gh resolves from current branch when the number is omitted.
+            branch = current_branch(cwd=cwd)
+            if branch is None:
+                return Decision(allow=True)
+            pr_num = pr_for_branch(branch, cwd=cwd, repo=repo)
+            if pr_num is None:
+                return Decision(allow=True)  # gh would fail naturally
+        lookup = pr_num
 
-    pr_num, lookup = pr
     refs = pr_refs_for(lookup, cwd=cwd, repo=repo)
     if refs is None:
         return Decision(allow=True)  # gh failure — fail open
@@ -551,10 +608,9 @@ _CMDSUB_PLACEHOLDER = "$__cmdsub__"
 _GH_PR_CREATE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+create\b")
 _GH_PR_MERGE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+merge\b")
 _FLAGS = r"(?:\s+-\S+(?:\s+[^-\s]\S*)?)*"
-# After a parse failure, also match gh by path, with global flags, or at the
-# start of a wrapped script.
+# After a parse failure, also match gh by path or with global flags.
 _GH_PR_FALLBACK_RE = re.compile(
-    r"""(?:^|[\s;&|]|(?:\s-\w*c|\beval|<<<)\s*\$?['"])(?:[^\s;&|()'"`]*/)?gh"""
+    r"""(?:^|[\s;&|])(?:[^\s;&|()'"`]*/)?gh"""
     rf"""(?P<gh_flags>{_FLAGS})\s+pr(?P<pr_flags>{_FLAGS})\s+(?P<subcommand>create|merge)\b"""
 )
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
@@ -613,8 +669,7 @@ def _fallback_targets(source: str, subcommand: str) -> Iterator[str]:
     for m in _GH_PR_FALLBACK_RE.finditer(source):
         if m["subcommand"] != subcommand or legacy_re.fullmatch(m[0]):
             continue
-        # An unmatched quote would otherwise become part of a flag's value.
-        target = f"gh pr {subcommand}" + re.sub(r"['\"`]", " ", source[m.end():])
+        target = f"gh pr {subcommand}{source[m.end():]}"
         repo = _merge_repo(m["pr_flags"] + m["gh_flags"])
         yield target if repo is None else f"{target} --repo {repo}"
 
@@ -681,6 +736,10 @@ def _gh_pr_targets(
             else:
                 targets.extend(_script_targets(body, subcommand, depth=depth + 1))
             words.append(_CMDSUB_PLACEHOLDER)
+        elif kind == "ansi_c":
+            words.append(shlex.quote(_decode_ansi_c(source[left + 2:right - 1])))
+        elif kind == "dollar_quote":
+            words.append("")  # Drop the $.
         elif kind in ("expanding_script", "expanding_data"):
             targets.extend(_gh_pr_targets(
                 source[left:right], subcommand, depth=depth + 1, expanding_body=kind,
@@ -733,11 +792,11 @@ def dispatch(cmd: str) -> Decision:
     cwd = extract_cwd(cmd)
     try:
         for segment in split_command_chain(cmd):
-            for target in _gh_pr_targets(segment, "create"):
+            for target in dict.fromkeys(_gh_pr_targets(segment, "create")):
                 d = check_create(target, cwd=cwd)
                 if not d.allow:
                     return d
-            for target in _gh_pr_targets(segment, "merge"):
+            for target in dict.fromkeys(_gh_pr_targets(segment, "merge")):
                 d = check_merge(target, cwd=cwd)
                 if not d.allow:
                     return d
