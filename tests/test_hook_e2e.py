@@ -990,10 +990,8 @@ def test_merge_reads_number_after_flag_values(args, feature_repo, gh_stub, run_h
     log = tmp_path / "gh.args"
     env = {"MOCK_GH_ARGS_FILE": str(log)}
     _assert_allow(*run_hook(_payload(f"gh pr merge {args}"), feature_repo, env))
-    lines = log.read_text().splitlines()
-    assert [line.split(" --repo ")[0] for line in lines] == [
-        "pr view 42 --json baseRefName,headRefName",
-    ]
+    repo = " --repo 7" if args.startswith(("-R", "--repo")) else ""
+    assert log.read_text().splitlines() == [f"pr view 42 --json baseRefName,headRefName{repo}"]
 
 
 def test_merge_word_that_only_holds_a_url_views_number(feature_repo, gh_stub, run_hook, tmp_path):
@@ -1030,3 +1028,105 @@ def test_eval_merge_looks_up_once(feature_repo, gh_stub, run_hook, tmp_path):
     env = {"MOCK_GH_ARGS_FILE": str(log)}
     _assert_allow(*run_hook(_payload("eval gh pr merge 42"), feature_repo, env))
     assert log.read_text().splitlines() == ["pr view 42 --json baseRefName,headRefName"]
+
+
+@pytest.mark.parametrize("args, expected", [
+    ('"$mode" https://github.com/other/repo/pull/5', "https://github.com/other/repo/pull/5"),
+    ("--body 'See https://github.com/other/repo/pull/7' \"https://github.com/$ORG/app/pull/42\"", "42"),
+    ("--body 'fixes 7 now' \"$mode\" 42", "42"),
+    ("--body 'fixes 7 now' \"$REPO_URL/pull/42\"", "42"),
+    ("--body 'fixes 7 now' '#42'", "42"),
+], ids=["variable-before-url", "variable-url", "variable-before-number", "url-in-variable", "hash-number"])
+def test_merge_finds_pr_among_arguments(args, expected, feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"develop","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    env = {"MOCK_GH_ARGS_FILE": str(log)}
+    _assert_allow(*run_hook(_payload(f"gh pr merge {args}"), feature_repo, env))
+    assert log.read_text().splitlines() == [f"pr view {expected} --json baseRefName,headRefName"]
+
+
+def test_merge_without_pr_argument_ignores_number_in_body(feature_repo, gh_stub, run_hook, tmp_path):
+    gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
+    log = tmp_path / "gh.args"
+    env = {"MOCK_GH_ARGS_FILE": str(log), "MOCK_GH_STDOUT_PR_LIST": '[{"number":42}]'}
+    code, out, _ = run_hook(_payload("gh pr merge --body 'fixes 7 now'"), feature_repo, env)
+    assert code == 0
+    _assert_deny(out, "PR #42")
+    assert log.read_text().splitlines() == [
+        "pr list --head feature/x --json number",
+        "pr view 42 --json baseRefName,headRefName",
+    ]
+
+
+# Bash runs the create in each of these.
+@pytest.mark.parametrize("cmd", [
+    "bash -c 'gh pr create --base main' \"a\\\\\n\"",
+    "bash -c '# note \\\ngh pr create --base main'",
+    "bash <<'EOF'\n# note \\\ngh pr create --base main\nEOF",
+    "g\\\nh pr create --base main",
+    "gh pr create \\\r\n --base main",
+    'echo "$\\\n(gh pr create --base main)"',
+    "cat <<EOF\nit's \\\nEOF\nEOF\nbash -c 'gh pr create --base main'",
+    "cat <<EOF\nit's \\\\\nEOF\nbash -c 'gh pr create --base main'",
+], ids=[
+    "escaped-backslash", "comment-in-script", "comment-in-heredoc", "inside-word", "crlf",
+    "inside-substitution-opener", "joined-terminator", "escaped-backslash-terminator",
+])
+def test_line_continuation_does_not_hide_create(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("word", [
+    "E'O'F", "'E'OF", 'E"O"F', "E\\OF", "$'EOF'", "'E''OF'",
+], ids=["quoted-middle", "quoted-start", "double-quoted", "escaped", "ansi-c", "two-parts"])
+def test_heredoc_delimiter_with_quotes_does_not_hide_create(word, feature_repo, gh_stub, run_hook):
+    cmd = f"cat <<{word}\nit's\nEOF\nbash -c 'gh pr create --base main'"
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_quoted_heredoc_delimiter_keeps_body_as_data_in_substitution(feature_repo, gh_stub, run_hook):
+    cmd = "gh pr create --base develop --body \"$(cat <<E'O'F\n$(gh pr create --base main)\nEOF\n)\""
+    _assert_allow(*run_hook(_payload(cmd), feature_repo))
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo \"$(bash <<E'O'F\ngh pr create --base main\nEOF\n)\"",
+    "echo \"$(bash <<'EOF'\ngh pr create --base main\nEOF\n)\"",
+    "X=\"$(cat <<'EOF' | /bin/sh\ngh pr create --base main\nEOF\n)\"",
+    "echo \"$(cat <<'EOF' \\\n| bash\ngh pr create --base main\nEOF\n)\"",
+], ids=["odd-delimiter", "quoted-delimiter", "pipeline", "continued-line"])
+def test_shell_reads_heredoc_in_quoted_substitution_denied(cmd, feature_repo, gh_stub, run_hook):
+    code, out, err = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    assert "Traceback" not in err
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+@pytest.mark.parametrize("body", [
+    "run bash, never gh pr create --base main",
+    "bash\ngh pr create --base main",
+    "never gh pr create --base main \\",
+], ids=["shell-in-prose", "shell-on-first-line", "ends-in-backslash"])
+def test_pr_body_heredoc_mention_allowed(body, feature_repo, gh_stub, run_hook):
+    cmd = f"gh pr create --base develop --body \"$(cat <<'EOF'\n{body}\nEOF\n)\""
+    _assert_allow(*run_hook(_payload(cmd), feature_repo))
+
+
+def test_joined_heredoc_line_is_not_a_terminator(feature_repo, gh_stub, run_hook):
+    cmd = "cat <<EOF\nx \\\nEOF\nit's\nEOF\nbash -c 'gh pr create --base main'"
+    code, out, _ = run_hook(_payload(cmd), feature_repo)
+    assert code == 0
+    _assert_deny(out, "cannot create", '--base "main"')
+
+
+def test_merge_branch_name_with_digits_is_not_a_number(feature_repo, gh_stub, run_hook, tmp_path):
+    log = tmp_path / "gh.args"
+    env = {"MOCK_GH_ARGS_FILE": str(log), "MOCK_GH_STDOUT_PR_LIST": "[]"}
+    _assert_allow(*run_hook(_payload("gh pr merge 5-fix-login"), feature_repo, env))
+    assert log.read_text().splitlines() == ["pr list --head feature/x --json number"]

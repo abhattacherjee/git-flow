@@ -108,7 +108,7 @@ def parse_pr_number(cmd: str) -> Optional[str]:
     return None
 
 
-_PR_URL_RE = re.compile(r"https?://[^/\s]+/[^/\s]+/[^/\s]+/pull/(\d+)(?:[/?#].*)?")
+_PR_ARGUMENT_RE = re.compile(r"#?([0-9]+)|.*/pull/([0-9]+)(?:[/?#].*)?", re.DOTALL)
 # `gh pr merge` flags whose value is the next word. In a short cluster, only
 # when the first of these letters is also the last letter.
 _MERGE_VALUE_FLAG_RE = re.compile(
@@ -116,24 +116,36 @@ _MERGE_VALUE_FLAG_RE = re.compile(
 )
 
 
-def _merge_selector(cmd: str) -> Optional[str]:
-    """Return the word of a `gh pr merge ...` command that names the PR, or None."""
+def _merge_pr(cmd: str) -> Optional[tuple[str, str]]:
+    """Return the PR number a `gh pr merge` command names, and what to look it up by.
+
+    Only the command's arguments count, not text in a flag's value. A full URL is
+    looked up whole, because its PR can be in another repository.
+    """
     try:
         args = iter(shlex.split(cmd)[3:])
     except ValueError:
-        return None
+        number = parse_pr_number(cmd)  # Raw command from the parse-failure fallback.
+        return (number, number) if number else None
     for arg in args:
-        if not arg.startswith("-"):
-            return arg
-        if _MERGE_VALUE_FLAG_RE.fullmatch(arg):
-            next(args, None)
+        if arg.startswith("-"):
+            if _MERGE_VALUE_FLAG_RE.fullmatch(arg):
+                next(args, None)
+        elif match := _PR_ARGUMENT_RE.fullmatch(arg):
+            number = match[1] or match[2]
+            # gh runs without a shell here, so it would not find a URL that holds a $.
+            whole = arg.startswith(("https://", "http://")) and "$" not in arg
+            return number, arg if whole else number
     return None
 
 
 _BACKTICK_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
+# A delimiter can mix plain, escaped and quoted parts, as in <<E'O'F.
 _HEREDOC_RE = re.compile(
-    r"""<<(-?)[ \t]*('[^'\n]*'|"[^"\n]*"|\\?[^\s;&|()<>\\"']+)(?=[\s;&|()<>]|$)"""
+    r"""<<(-?)[ \t]*((?:\$?'[^'\n]*'|\$?"[^"\n]*"|\\.|\$(?!['"])|[^\s;&|()<>\\"'$])+)"""
+    r"""(?=[\s;&|()<>]|$)"""
 )
+_HEREDOC_QUOTE_RE = re.compile(r"""\$?'([^']*)'|\$?"([^"]*)"|\\(.)""")
 _REDIRECT_RE = re.compile(r"&>>?|>>|>&|<&|<>|>\||[<>]")
 _ANSI_C_RE = re.compile(r"\$'(?:\\.|[^'\\])*'", re.DOTALL)
 _ANSI_C_ESCAPE_RE = re.compile(
@@ -179,9 +191,11 @@ def _heredoc_spans(
 ) -> Iterator[tuple[str, int, int]]:
     """Locate each body and terminator, preserving the delimiter's quoting."""
     for dash, word in heredocs:
-        delimiter = word[1:-1] if word[0] in "'\"" else word.lstrip("\\")
+        delimiter = _HEREDOC_QUOTE_RE.sub(lambda m: m[1] or m[2] or m[3] or "", word)
+        # With a plain delimiter, a line joined to the one before is not a terminator.
+        joined = r"(?<!(?<!\\)\\\n)" if word == delimiter else ""
         indent = r"\t*" if dash else ""
-        terminator = re.compile("^" + indent + re.escape(delimiter) + "$", re.M)
+        terminator = re.compile("^" + joined + indent + re.escape(delimiter) + "$", re.M)
         end = terminator.search(text, start + 1)
         kind = "data" if end and in_quoted_substitution else "script"
         if word == delimiter:
@@ -237,7 +251,10 @@ def _shell_spans(
             i += 3
             continue
         if ch == "\\" and quote != "'":
-            i += 3 if text.startswith("\\\r\n", i) else 2
+            end = i + (3 if text.startswith("\\\r\n", i) else 2)
+            if not parens and text[end - 1:end] == "\n":
+                yield "continuation", i, end
+            i = end
             continue
         if ch == quote:
             quote = ""
@@ -323,6 +340,18 @@ def _shell_spans(
         start, outer_quote, _ = parens[0]
         kind = "open_quoted_substitution" if outer_quote == '"' else "open_substitution"
         yield kind, start, len(text)
+
+
+def _join_lines(text: str, **scan) -> str:
+    """Remove line continuations, as Bash does before it reads words."""
+    parts = []
+    start = 0
+    for kind, left, right in _shell_spans(text, **scan):
+        if kind == "continuation":
+            parts.append(text[start:left])
+            start = right
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def split_command_chain(cmd: str) -> list[str]:
@@ -563,23 +592,18 @@ def _merge_repo(cmd: str) -> Optional[str]:
 def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
     """Validate a single `gh pr merge ...` command segment."""
     repo = _merge_repo(cmd)
-    selector = _merge_selector(cmd) or ""
-    url = _PR_URL_RE.fullmatch(selector)
-    # gh runs without a shell here, so it would not find a URL that holds a $.
-    if url and "$" not in selector:
-        pr_num, lookup = url[1], selector
-    else:
-        pr_num = selector if selector.isdigit() else parse_pr_number(cmd)
+    pr = _merge_pr(cmd)
+    if pr is None:
+        # gh resolves from current branch when the number is omitted.
+        branch = current_branch(cwd=cwd)
+        if branch is None:
+            return Decision(allow=True)
+        pr_num = pr_for_branch(branch, cwd=cwd, repo=repo)
         if pr_num is None:
-            # gh resolves from current branch when the number is omitted.
-            branch = current_branch(cwd=cwd)
-            if branch is None:
-                return Decision(allow=True)
-            pr_num = pr_for_branch(branch, cwd=cwd, repo=repo)
-            if pr_num is None:
-                return Decision(allow=True)  # gh would fail naturally
-        lookup = pr_num
+            return Decision(allow=True)  # gh would fail naturally
+        pr = pr_num, pr_num
 
+    pr_num, lookup = pr
     refs = pr_refs_for(lookup, cwd=cwd, repo=repo)
     if refs is None:
         return Decision(allow=True)  # gh failure — fail open
@@ -614,6 +638,7 @@ _GH_PR_FALLBACK_RE = re.compile(
     rf"""(?P<gh_flags>{_FLAGS})\s+pr(?P<pr_flags>{_FLAGS})\s+(?P<subcommand>create|merge)\b"""
 )
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
+_SHELL_WORD_RE = re.compile(rf"(?<![\w.-])(?:{'|'.join(sorted(_SHELLS))})(?![\w.-])")
 _COMMAND_OPTION_RE = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
 
@@ -705,8 +730,15 @@ def _gh_pr_targets(
     expanding_body: Optional[str] = None,
 ) -> list[str]:
     """Collect PR commands, including those in substitutions and heredoc bodies."""
-    # Bash removes line continuations before tokenizing. shlex does not.
-    source = segment.replace("\\\r\n", "").replace("\\\n", "")
+    scan = {
+        "heredoc_body": expanding_body is not None,
+        "in_quoted_substitution": in_quoted_substitution,
+        "depth": depth,
+    }
+    source = _join_lines(segment, **scan)
+    # A shell on the opening line may run a heredoc body that is data otherwise.
+    if _SHELL_WORD_RE.search(source.split("\n", 1)[0]):
+        scan["in_quoted_substitution"] = False
     targets = []
     commands = []
     chunks = []
@@ -714,10 +746,7 @@ def _gh_pr_targets(
     redirect = ""
     words = []
     start = 0
-    for kind, left, right in _shell_spans(
-        source, heredoc_body=expanding_body is not None,
-        in_quoted_substitution=in_quoted_substitution, depth=depth,
-    ):
+    for kind, left, right in _shell_spans(source, **scan):
         words.append(source[start:left])
         if kind in ("chain", "operator", "redirect", "here_string"):
             chunks.append((redirect, "".join(words)))
