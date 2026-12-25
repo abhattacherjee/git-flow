@@ -108,11 +108,54 @@ def parse_pr_number(cmd: str) -> Optional[str]:
     return None
 
 
-_BACKTICK_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
-_HEREDOC_RE = re.compile(
-    r"""<<(-?)[ \t]*('[^'\n]*'|"[^"\n]*"|\\?[^\s;&|()<>\\"']+)(?=[\s;&|()<>]|$)"""
+_PR_ARGUMENT_RE = re.compile(r"#?([0-9]+)|.*/pull/([0-9]+)(?:[/?#].*)?", re.DOTALL)
+# `gh pr merge` flags whose value is the next word. In a short cluster, only
+# when the first of these letters is also the last letter.
+_MERGE_VALUE_FLAG_RE = re.compile(
+    r"--(?:author-email|body|body-file|subject|match-head-commit|repo)|-[^-AbFtR]*[AbFtR]"
 )
+
+
+def _merge_pr(cmd: str) -> Optional[tuple[str, str]]:
+    """Return the PR number a `gh pr merge` command names, and what to look it up by.
+
+    Only the command's arguments count, not text in a flag's value. A full URL is
+    looked up whole, because its PR can be in another repository.
+    """
+    try:
+        args = iter(shlex.split(cmd)[3:])
+    except ValueError:
+        number = parse_pr_number(cmd)  # Raw command from the parse-failure fallback.
+        return (number, number) if number else None
+    for arg in args:
+        if arg.startswith("-"):
+            if _MERGE_VALUE_FLAG_RE.fullmatch(arg):
+                next(args, None)
+        elif match := _PR_ARGUMENT_RE.fullmatch(arg):
+            number = match[1] or match[2]
+            # gh runs without a shell here, so it would not find a URL that holds a $.
+            whole = arg.startswith(("https://", "http://")) and "$" not in arg
+            return number, arg if whole else number
+    return None
+
+
+_BACKTICK_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
+# A delimiter can mix plain, escaped and quoted parts, as in <<E'O'F.
+_HEREDOC_RE = re.compile(
+    r"""<<(-?)[ \t]*((?:\$?'[^'\n]*'|\$?"[^"\n]*"|\\.|\$(?!['"])|[^\s;&|()<>\\"'$])+)"""
+    r"""(?=[\s;&|()<>]|$)"""
+)
+_HEREDOC_QUOTE_RE = re.compile(r"""\$?'([^']*)'|\$?"([^"]*)"|\\(.)""")
 _REDIRECT_RE = re.compile(r"&>>?|>>|>&|<&|<>|>\||[<>]")
+_ANSI_C_RE = re.compile(r"\$'(?:\\.|[^'\\])*'", re.DOTALL)
+_ANSI_C_ESCAPE_RE = re.compile(
+    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c(?:\\\\|.)|.)",
+    re.DOTALL,
+)
+_ANSI_C_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
 _MAX_SCAN_DEPTH = 32
 
 
@@ -120,14 +163,39 @@ class _ScanTooDeep(Exception):
     """The command exceeds the heredoc and substitution nesting limit."""
 
 
+def _ansi_c_char(match: re.Match) -> str:
+    """Return the character for one backslash escape of a $'...' string."""
+    escape = match[1]
+    head, rest = escape[0], escape[1:]
+    if head in "xuU" and rest:
+        code = int(rest, 16)
+    elif head in "01234567":
+        code = int(escape, 8) & 0xFF  # Bash keeps one byte.
+    elif head == "c" and rest:
+        code = 0x7F if rest[0] == "?" else ord(rest[0]) & 0x1F
+    else:
+        return _ANSI_C_ESCAPES.get(escape, match[0])
+    # A surrogate or too large a value would raise later and allow the command.
+    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+        return "\ufffd"
+    return chr(code)
+
+
+def _decode_ansi_c(text: str) -> str:
+    """Decode the text between the quotes of $'...'. Bash ends the string at a NUL."""
+    return _ANSI_C_ESCAPE_RE.sub(_ansi_c_char, text).split("\0", 1)[0]
+
+
 def _heredoc_spans(
     text: str, start: int, heredocs: list[tuple[str, str]], in_quoted_substitution: bool,
 ) -> Iterator[tuple[str, int, int]]:
     """Locate each body and terminator, preserving the delimiter's quoting."""
     for dash, word in heredocs:
-        delimiter = word[1:-1] if word[0] in "'\"" else word.lstrip("\\")
+        delimiter = _HEREDOC_QUOTE_RE.sub(lambda m: m[1] or m[2] or m[3] or "", word)
+        # With a plain delimiter, a line joined to the one before is not a terminator.
+        joined = r"(?<!(?<!\\)\\\n)" if word == delimiter else ""
         indent = r"\t*" if dash else ""
-        terminator = re.compile("^" + indent + re.escape(delimiter) + "$", re.M)
+        terminator = re.compile("^" + joined + indent + re.escape(delimiter) + "$", re.M)
         end = terminator.search(text, start + 1)
         kind = "data" if end and in_quoted_substitution else "script"
         if word == delimiter:
@@ -164,6 +232,17 @@ def _shell_spans(
             word = text[word_start:i]
             fd_start = word_start if word.isascii() and word.isdigit() else i
             word_start = i + 1
+        if ch == "$" and not quote and not in_prose:
+            if text.startswith("$$", i):  # The process id. A quote after it is a normal one.
+                i += 2
+                continue
+            if match := _ANSI_C_RE.match(text, i):
+                if not parens:
+                    yield "ansi_c", i, match.end()
+                i = match.end()
+                continue
+            if not parens and text.startswith('$"', i):
+                yield "dollar_quote", i, i + 1
         if not quote and not in_prose and text.startswith("\\$(", i):
             # The escaped dollar does not open a command substitution. Keep
             # its apparent body out of the search for command words as well.
@@ -172,7 +251,10 @@ def _shell_spans(
             i += 3
             continue
         if ch == "\\" and quote != "'":
-            i += 3 if text.startswith("\\\r\n", i) else 2
+            end = i + (3 if text.startswith("\\\r\n", i) else 2)
+            if not parens and text[end - 1:end] == "\n":
+                yield "continuation", i, end
+            i = end
             continue
         if ch == quote:
             quote = ""
@@ -214,7 +296,7 @@ def _shell_spans(
                 continue
             elif text.startswith("<<<", i):  # here-string
                 if not parens:
-                    yield "operator", i, i + 3
+                    yield "here_string", fd_start, i + 3
                     word_start = i + 3
                 i += 3
                 continue
@@ -222,7 +304,7 @@ def _shell_spans(
                 match = _HEREDOC_RE.match(text, i)
                 if match:
                     if not parens:
-                        yield "operator", i, i + 2
+                        yield "redirect", fd_start, match.start(2)
                         word_start = match.end()
                     dash, delimiter = match.groups()
                     heredocs.append((dash, delimiter))
@@ -258,6 +340,18 @@ def _shell_spans(
         start, outer_quote, _ = parens[0]
         kind = "open_quoted_substitution" if outer_quote == '"' else "open_substitution"
         yield kind, start, len(text)
+
+
+def _join_lines(text: str, **scan) -> str:
+    """Remove line continuations, as Bash does before it reads words."""
+    parts = []
+    start = 0
+    for kind, left, right in _shell_spans(text, **scan):
+        if kind == "continuation":
+            parts.append(text[start:left])
+            start = right
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def split_command_chain(cmd: str) -> list[str]:
@@ -334,10 +428,10 @@ def has_develop_branch(cwd: Optional[str] = None) -> bool:
 
 
 def pr_refs_for(
-    pr_num: str, cwd: Optional[str] = None, repo: Optional[str] = None
+    pr: str, cwd: Optional[str] = None, repo: Optional[str] = None
 ) -> Optional[tuple[str, str]]:
-    """Return (baseRefName, headRefName) for a PR number, or None on failure."""
-    args = ["gh", "pr", "view", pr_num, "--json", "baseRefName,headRefName"]
+    """Return (baseRefName, headRefName) for a PR number or URL, or None on failure."""
+    args = ["gh", "pr", "view", pr, "--json", "baseRefName,headRefName"]
     if repo is not None:
         args.extend(["--repo", repo])
     raw = _run(args, timeout=10.0, cwd=cwd)
@@ -379,12 +473,14 @@ class Decision:
     reason: str = ""
 
 
-def diag_wrong_base_pr(*, pr_num: str, actual: str, expected: str, branch_type: str) -> str:
+def diag_wrong_base_pr(
+    *, pr_num: str, actual: str, expected: str, branch_type: str, lookup: Optional[str] = None,
+) -> str:
     return (
         f'✗ ABORTING: PR #{pr_num} has base "{actual}", expected "{expected}".\n'
         f"{branch_type} branches must merge to {expected}, not {actual}.\n\n"
         f"To fix:\n"
-        f"  gh pr edit {pr_num} --base {expected}\n\n"
+        f"  gh pr edit {lookup or pr_num} --base {expected}\n\n"
         f"Then re-run."
     )
 
@@ -496,8 +592,8 @@ def _merge_repo(cmd: str) -> Optional[str]:
 def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
     """Validate a single `gh pr merge ...` command segment."""
     repo = _merge_repo(cmd)
-    pr_num = parse_pr_number(cmd)
-    if pr_num is None:
+    pr = _merge_pr(cmd)
+    if pr is None:
         # gh resolves from current branch when the number is omitted.
         branch = current_branch(cwd=cwd)
         if branch is None:
@@ -505,8 +601,10 @@ def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
         pr_num = pr_for_branch(branch, cwd=cwd, repo=repo)
         if pr_num is None:
             return Decision(allow=True)  # gh would fail naturally
+        pr = pr_num, pr_num
 
-    refs = pr_refs_for(pr_num, cwd=cwd, repo=repo)
+    pr_num, lookup = pr
+    refs = pr_refs_for(lookup, cwd=cwd, repo=repo)
     if refs is None:
         return Decision(allow=True)  # gh failure — fail open
     actual_base, head = refs
@@ -520,6 +618,7 @@ def check_merge(cmd: str, cwd: Optional[str] = None) -> Decision:
             allow=False,
             reason=diag_wrong_base_pr(
                 pr_num=pr_num,
+                lookup=lookup,
                 actual=actual_base,
                 expected=canonical_base(bases),
                 branch_type=_branch_type_label(head),
@@ -532,12 +631,25 @@ _CMDSUB_PLACEHOLDER = "$__cmdsub__"
 # Preserve legacy detection on shlex parse failures.
 _GH_PR_CREATE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+create\b")
 _GH_PR_MERGE_RE = re.compile(r"(?:^|[\s;&|])gh\s+pr\s+merge\b")
+_FLAGS = r"(?:\s+-\S+(?:\s+[^-\s]\S*)?)*"
+# After a parse failure, also match gh by path or with global flags.
+_GH_PR_FALLBACK_RE = re.compile(
+    r"""(?:^|[\s;&|])(?:[^\s;&|()'"`]*/)?gh"""
+    rf"""(?P<gh_flags>{_FLAGS})\s+pr(?P<pr_flags>{_FLAGS})\s+(?P<subcommand>create|merge)\b"""
+)
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
+_SHELL_WORD_RE = re.compile(rf"(?<![\w.-])(?:{'|'.join(sorted(_SHELLS))})(?![\w.-])")
+_COMMAND_OPTION_RE = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
 
 def _targets_in_words(tokens: list[str], subcommand: str) -> Iterator[str]:
     """Match gh with global options before or after pr in one command's argv."""
+    j = 0
     for k, token in enumerate(tokens):
-        if token != "gh":
+        if k < j:
+            continue  # Already read as an option of the previous gh.
+        # A variable or a substitution can hold the path to gh.
+        if os.path.basename(token) != "gh" and not token.startswith("$"):
             continue
         j = k + 1
         repo = None
@@ -560,6 +672,33 @@ def _targets_in_words(tokens: list[str], subcommand: str) -> Iterator[str]:
             yield shlex.join(["gh", "pr", subcommand, *args])
 
 
+def _scripts_in_words(tokens: list[str]) -> Iterator[str]:
+    """Find words that eval or a shell's -c option may run as commands.
+
+    Every word after -c counts, so an option between -c and the script hides nothing.
+    """
+    in_shell = False
+    for k, token in enumerate(tokens):
+        if token == "eval":
+            yield " ".join(tokens[k + 1:])
+            return
+        if in_shell and _COMMAND_OPTION_RE.fullmatch(token):
+            yield from tokens[k + 1:]
+            return
+        in_shell = in_shell or os.path.basename(token) in _SHELLS
+
+
+def _fallback_targets(source: str, subcommand: str) -> Iterator[str]:
+    """Match commands that shlex cannot parse and the legacy pattern misses."""
+    legacy_re = _GH_PR_CREATE_RE if subcommand == "create" else _GH_PR_MERGE_RE
+    for m in _GH_PR_FALLBACK_RE.finditer(source):
+        if m["subcommand"] != subcommand or legacy_re.fullmatch(m[0]):
+            continue
+        target = f"gh pr {subcommand}{source[m.end():]}"
+        repo = _merge_repo(m["pr_flags"] + m["gh_flags"])
+        yield target if repo is None else f"{target} --repo {repo}"
+
+
 def _script_targets(
     script: str, subcommand: str, *, depth: int, in_quoted_substitution: bool = False,
 ) -> Iterator[str]:
@@ -570,15 +709,20 @@ def _script_targets(
         )
 
 
-def _command_words(chunks: list[str]) -> Iterator[str]:
-    """Read a command split at redirects, omitting each redirect's target word."""
-    for i, chunk in enumerate(chunks):
+def _command_words(chunks: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """Read a command split at redirects. Return its words and its here-strings."""
+    words = []
+    here_strings = []
+    for redirect, chunk in chunks:
         lex = shlex.shlex(chunk, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         lex.commenters = ""  # _shell_spans already removed shell comments.
-        if i:
-            next(lex, None)
-        yield from lex
+        if redirect:
+            target = next(lex, "")
+            if redirect == "here_string":
+                here_strings.append(target)
+        words.extend(lex)
+    return words, here_strings
 
 
 def _gh_pr_targets(
@@ -586,22 +730,29 @@ def _gh_pr_targets(
     expanding_body: Optional[str] = None,
 ) -> list[str]:
     """Collect PR commands, including those in substitutions and heredoc bodies."""
-    # Bash removes line continuations before tokenizing. shlex does not.
-    source = segment.replace("\\\r\n", "").replace("\\\n", "")
+    scan = {
+        "heredoc_body": expanding_body is not None,
+        "in_quoted_substitution": in_quoted_substitution,
+        "depth": depth,
+    }
+    source = _join_lines(segment, **scan)
+    # A shell on the opening line may run a heredoc body that is data otherwise.
+    if _SHELL_WORD_RE.search(source.split("\n", 1)[0]):
+        scan["in_quoted_substitution"] = False
     targets = []
     commands = []
     chunks = []
+    quoted_bodies = []
+    redirect = ""
     words = []
     start = 0
-    for kind, left, right in _shell_spans(
-        source, heredoc_body=expanding_body is not None,
-        in_quoted_substitution=in_quoted_substitution, depth=depth,
-    ):
+    for kind, left, right in _shell_spans(source, **scan):
         words.append(source[start:left])
-        if kind in ("chain", "operator", "redirect"):
-            chunks.append("".join(words))
+        if kind in ("chain", "operator", "redirect", "here_string"):
+            chunks.append((redirect, "".join(words)))
             words = []
-            if kind != "redirect":
+            redirect = kind if kind in ("redirect", "here_string") else ""
+            if not redirect:
                 commands.append(chunks)
                 chunks = []
         elif kind.endswith("substitution"):
@@ -609,11 +760,15 @@ def _gh_pr_targets(
             body = body[2:] if body.startswith("$(") else body[1:]
             if not kind.startswith("open_"):
                 body = body[:-1]
-            targets.extend(_script_targets(
-                body, subcommand, depth=depth + 1,
-                in_quoted_substitution=kind in ("quoted_substitution", "open_quoted_substitution"),
-            ))
+            if kind in ("quoted_substitution", "open_quoted_substitution"):
+                quoted_bodies.append(body)
+            else:
+                targets.extend(_script_targets(body, subcommand, depth=depth + 1))
             words.append(_CMDSUB_PLACEHOLDER)
+        elif kind == "ansi_c":
+            words.append(shlex.quote(_decode_ansi_c(source[left + 2:right - 1])))
+        elif kind == "dollar_quote":
+            words.append("")  # Drop the $.
         elif kind in ("expanding_script", "expanding_data"):
             targets.extend(_gh_pr_targets(
                 source[left:right], subcommand, depth=depth + 1, expanding_body=kind,
@@ -633,18 +788,30 @@ def _gh_pr_targets(
             body = re.sub(r"\\([$`\\])", r"\1", "".join(words))
             targets.extend(_script_targets(body, subcommand, depth=depth))
         return targets
-    chunks.append("".join(words))
+    chunks.append((redirect, "".join(words)))
     commands.append(chunks)
 
     outer_targets = []
+    scripts = []
     try:
         for chunks in commands:
-            outer_targets.extend(_targets_in_words(list(_command_words(chunks)), subcommand))
+            tokens, here_strings = _command_words(chunks)
+            outer_targets.extend(_targets_in_words(tokens, subcommand))
+            scripts.extend(here_strings)
+            scripts.extend(_scripts_in_words(tokens))
     except ValueError:
         legacy_re = _GH_PR_CREATE_RE if subcommand == "create" else _GH_PR_MERGE_RE
-        if legacy_re.search(" " + source):
-            targets.append(segment)
-        return targets
+        outer_targets = [segment] if legacy_re.search(" " + source) else []
+        outer_targets.extend(_fallback_targets(source, subcommand))
+    for body in quoted_bodies:
+        # A heredoc in "$(...)" is data unless its output may become a script.
+        targets.extend(_script_targets(
+            body, subcommand, depth=depth + 1, in_quoted_substitution=not scripts,
+        ))
+    for script in scripts:
+        # Double quotes drop these backslashes, but shlex keeps them.
+        script = re.sub(r"\\([$`])", r"\1", script)
+        targets.extend(_script_targets(script, subcommand, depth=depth + 1))
     targets.extend(outer_targets)
     return targets
 
@@ -654,11 +821,11 @@ def dispatch(cmd: str) -> Decision:
     cwd = extract_cwd(cmd)
     try:
         for segment in split_command_chain(cmd):
-            for target in _gh_pr_targets(segment, "create"):
+            for target in dict.fromkeys(_gh_pr_targets(segment, "create")):
                 d = check_create(target, cwd=cwd)
                 if not d.allow:
                     return d
-            for target in _gh_pr_targets(segment, "merge"):
+            for target in dict.fromkeys(_gh_pr_targets(segment, "merge")):
                 d = check_merge(target, cwd=cwd)
                 if not d.allow:
                     return d
