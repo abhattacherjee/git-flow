@@ -68,6 +68,10 @@ Delegate: claude — short prose, and a check of the whole branch.
 - `cat <<< '...'` with a wrong-base PR command in the string is denied, as a heredoc is.
 - `bash -c '... \$(...)'` in single quotes is denied, though the inner shell would not run it.
 
+## Looser than today
+
+One rule: a `<<<` word no longer splits its command in two. `gh pr create <<< body --base develop` is allowed, because its base is `develop`. `cat <<< gh pr create` is allowed, because only the word `gh` is the string and no PR command runs.
+
 ## Known limits
 
-These still pass: a script piped from `echo` or `printf`, `su -c`, `ssh`, `python -c`, `env -S`, a script in a variable, `$'...'` with escapes such as `\n`, and a script file. A `cd` inside a wrapped script does not change where the hook looks up the branch.
+These still pass: a script piped from `echo` or `printf`, `su -c`, `ssh`, `python -c`, `env -S`, a script in a variable, `$'...'` with escapes such as `\n`, and a script file. A heredoc body is also missed when a shell reads it inside a double-quoted `$(...)`, as in `echo "$(bash <<'EOF' ...)"`, and when `eval` wraps two nested quoted `$(...)`. A `cd` inside a wrapped script does not change where the hook looks up the branch.

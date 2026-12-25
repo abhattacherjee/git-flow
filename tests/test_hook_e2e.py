@@ -658,7 +658,7 @@ def test_create_with_redirection_wrong_base_denied(feature_repo, gh_stub, run_ho
 
 
 @pytest.mark.parametrize("redir", [
-    "2>/dev/null", "<input", '>>"a b"', ">&2", "<&0", "&>log", "<>file", ">|out",
+    "2>/dev/null", "<input", '>>"a b"', ">&2", "<&0", "&>log", "<>file", ">|out", "0<<<y",
 ])
 def test_merge_with_redirection_denies_named_pr(redir, feature_repo, gh_stub, run_hook):
     gh_stub('{"baseRefName":"main","headRefName":"feature/x"}')
@@ -760,6 +760,7 @@ def test_wrapper_runs_escaped_substitution_denied(cmd, feature_repo, gh_stub, ru
     "bash <<< 'gh pr create --base develop'",
     "/opt/homebrew/bin/gh pr create --base develop",
     "gh pr create --base develop <<< body",
+    "gh pr create <<< body --base develop",
     "echo \"$(cat <<'EOF'\ngh pr create --base main\nEOF\n)\"",
     "bash -c 'gh pr create --base develop --body \"$(cat <<\"EOF\"\nnot gh pr create --base main\nEOF\n)\"'",
     "bash -c 'echo \"never run gh pr create --base main\"'",
@@ -767,7 +768,8 @@ def test_wrapper_runs_escaped_substitution_denied(cmd, feature_repo, gh_stub, ru
     "git commit -m \"run bash -c 'gh pr create --base main'\"",
     "ls /opt/homebrew/bin/gh",
 ], ids=[
-    "bash-c", "sh-c-chain", "eval", "here-string", "gh-path", "here-string-body", "echo-heredoc",
+    "bash-c", "sh-c-chain", "eval", "here-string", "gh-path", "here-string-body", "base-after-here-string",
+    "echo-heredoc",
     "wrapped-pr-body", "wrapped-mention", "script-argument", "commit-message", "gh-path-only",
 ])
 def test_wrapper_without_wrong_base_allowed(cmd, feature_repo, gh_stub, run_hook):
